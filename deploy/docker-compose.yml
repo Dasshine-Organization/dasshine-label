@@ -15,7 +15,7 @@ services:
     volumes:
       - postgres_data:/var/lib/postgresql/data
     ports:
-      - "${POSTGRES_PORT:-5432}:5432"
+      - "${POSTGRES_BIND:-127.0.0.1}:${POSTGRES_PORT:-5432}:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-dasshine} -d ${POSTGRES_DB:-dasshine_label}"]
       interval: 5s
@@ -27,7 +27,7 @@ services:
     container_name: dasshine-redis
     restart: unless-stopped
     ports:
-      - "${REDIS_PORT:-6379}:6379"
+      - "${REDIS_BIND:-127.0.0.1}:${REDIS_PORT:-6379}:6379"
     volumes:
       - redis_data:/data
     healthcheck:
@@ -50,7 +50,10 @@ services:
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       UPLOAD_DIR: /app/uploads
       FILE_SERVER_BASE_URL: ${PUBLIC_URL:-http://localhost:8080}
-      BACKEND_CORS_ORIGINS: ${PUBLIC_URL:-http://localhost:8080}
+      FRONTEND_URL: ${FRONTEND_URL:-${PUBLIC_URL:-http://localhost:8080}}
+      BACKEND_CORS_ORIGINS: ${BACKEND_CORS_ORIGINS:-${PUBLIC_URL:-http://localhost:8080}}
+      AUTH_REGISTER_ENABLED: ${AUTH_REGISTER_ENABLED:-true}
+      DEMO_ENTRIES_ENABLED: ${DEMO_ENTRIES_ENABLED:-false}
       PRELABEL_ENABLE_LOCAL: ${PRELABEL_ENABLE_LOCAL:-false}
       STORAGE_BACKEND: ${STORAGE_BACKEND:-local}
       S3_ENDPOINT_URL: ${S3_ENDPOINT_URL:-}
@@ -90,7 +93,7 @@ services:
     container_name: dasshine-frontend
     restart: unless-stopped
     ports:
-      - "${HTTP_PORT:-8080}:80"
+      - "${HTTP_BIND:-0.0.0.0}:${HTTP_PORT:-8080}:80"
     depends_on:
       - backend
 

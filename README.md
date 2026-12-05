@@ -28,7 +28,7 @@
 | 模态 | 路径示例 | 说明 |
 |------|----------|------|
 | 图像 2D | `/annotate-image/:taskId` | 框/多边形/画笔像素、草稿、预标注、Automerge 共编 |
-| 点云 3D | `/annotate-3d/:taskId` | 3D 框 + 逐点标签、共编 presence |
+| 点云 3D | `/annotate-3d/:taskId` | 纯点云 3D 框 + 逐点标签。任务带相机图，或在工作台打开「联合 2D」时，可把 3D 框投影到图像并手动画关联框；「仅点云」回到纯点云画面 |
 | 具身 | `/annotate-embodied/:taskId` | 多路视频 / 关节轨迹 / 草稿共编 |
 | OCR | `/annotate-ocr/:taskId` | 文本检测与识别工作台 |
 | 文本 / 语音 / 视频 / 多模态 | `/annotate-text|audio|video|multimodal/:taskId` | 模态工作区草稿与提交 |
@@ -103,24 +103,33 @@ dasshine-label/
 
 ## 快速开始（Docker 推荐）
 
-### 生产部署
+### 生产部署（本机或第三方服务器）
+
+需要已安装 Docker 与 Docker Compose。数据库和 Redis 默认只监听 `127.0.0.1`，对外只开放 Web 端口。
 
 ```bash
 cd deploy
 cp .env.example .env
-# 至少修改 SECRET_KEY；PUBLIC_URL 改为实际访问地址
+# 第三方机器必改：
+#   PUBLIC_URL=http://<服务器IP>:8080    或 https://label.example.com
+#   SECRET_KEY=$(openssl rand -hex 32) 后写入 .env
 
 chmod +x deploy.sh
+./deploy.sh check
 ./deploy.sh up -d
+./deploy.sh init-admin admin '请换成强密码'
 ```
 
 | 服务 | 地址 |
 |------|------|
-| **Web 前端** | http://localhost:8080（`HTTP_PORT`） |
-| **API 文档** | http://localhost:8080/docs（仅 `DEBUG=true`） |
-| PostgreSQL | `localhost:5432` |
+| **Web 前端** | `PUBLIC_URL`（默认 http://localhost:8080，端口 `HTTP_PORT`） |
+| **健康检查** | `{PUBLIC_URL}/health` 、`{PUBLIC_URL}/ready` |
+| **API 文档** | `{PUBLIC_URL}/docs`（仅 `DEBUG=true`） |
+| PostgreSQL / Redis | 仅本机 `127.0.0.1`，不对外网开放 |
 
-首次访问请 **注册账号**，登录后创建组织/项目并导入数据。
+改过 `PUBLIC_URL` 后必须重新 `./deploy.sh up -d`，前端镜像会按该地址重建。前面再套一层 HTTPS 反代时，把 `PUBLIC_URL` 设成 `https://域名`，并让反代带上 `X-Forwarded-Proto`。对象存储用 `STORAGE_BACKEND=s3`。创建管理员后可把 `AUTH_REGISTER_ENABLED=false` 关掉公开注册。
+
+点云与图像联合标注不需要额外服务：没有相机图时是纯点云；任务 `data.cameras` / `data.images` 里有图像时自动进入联合模式，也可以在 3D 工作台手动打开「联合 2D」。
 
 ```bash
 ./deploy.sh ps
@@ -128,6 +137,8 @@ chmod +x deploy.sh
 ./deploy.sh worker          # 重启 Celery（up/dev 已默认启动）
 ./deploy.sh down
 ```
+
+更细的防火墙、反代和变量说明见 [`docs/deploy.md`](docs/deploy.md)。
 
 ### 开发模式（热重载）
 
