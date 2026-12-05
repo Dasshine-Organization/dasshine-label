@@ -29,6 +29,9 @@ import {
   readPointCloudSession,
 } from '../utils/pointCloudAnnotationSession'
 import { acknowledgeManualDraftSave } from '../utils/draftSaveNotify'
+import { useFusionStore } from '../store/fusionAnnotationStore'
+import { parseTaskCameras } from '../utils/fusionCameras'
+import FusionCameraPanel from '../components/annotation/3d/FusionCameraPanel'
 
 const TASK_STATUS_LABEL: Record<string, string> = {
   pending: '待领取',
@@ -51,6 +54,8 @@ export default function PointCloudAnnotation() {
   const [lastSavedAt, setLastSavedAt] = useState<string | null>(null)
   const [pointCloudUrl, setPointCloudUrl] = useState<string | undefined>(undefined)
   const { boxes3d, labelClasses, pointLabels } = useAnnotationStore()
+  const fusionEnabled = useFusionStore((s) => s.enabled)
+  const fusionRev = useFusionStore((s) => s.revision)
 
   const numericTaskId = Number(taskId)
   const useBackendTask =
@@ -72,13 +77,22 @@ export default function PointCloudAnnotation() {
           pointLabels: draft.pointLabels as Record<string, string>,
         })
       }
+      if (draft.fusion && typeof draft.fusion === 'object') {
+        useFusionStore.getState().hydrate(draft.fusion as { enabled?: boolean })
+      }
     }, []),
   )
 
   useEffect(() => {
     if (!useBackendTask || !connected) return
-    pushDraft({ boxes3d, labelClasses, pointLabels })
-  }, [boxes3d, labelClasses, pointLabels, useBackendTask, connected, pushDraft])
+    const fusion = useFusionStore.getState().exportSlice()
+    pushDraft({
+      boxes3d,
+      labelClasses,
+      pointLabels,
+      ...(fusion ? { fusion } : {}),
+    })
+  }, [boxes3d, labelClasses, pointLabels, fusionRev, useBackendTask, connected, pushDraft])
 
   const workStartRef = useRef(Date.now())
   const syncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -138,7 +152,9 @@ export default function PointCloudAnnotation() {
     const payload = exportPointCloudSessionPayload(taskId)
     if (
       !payload ||
-      (payload.boxes3d.length === 0 && Object.keys(payload.pointLabels || {}).length === 0)
+      (payload.boxes3d.length === 0 &&
+        Object.keys(payload.pointLabels || {}).length === 0 &&
+        !(payload.fusion?.manualBoxes?.length))
     ) {
       message.warning('暂无 3D 标注可提交')
       return
@@ -174,6 +190,7 @@ export default function PointCloudAnnotation() {
     setPointCloudUrl(undefined)
     useAnnotationStore.getState().setMode('3d')
     useAnnotationStore.getState().setCurrentTask(taskId, 0)
+    useFusionStore.getState().reset()
     useAnnotationStore.setState({
       boxes3d: [],
       selectedIds3d: [],
@@ -191,6 +208,7 @@ export default function PointCloudAnnotation() {
       try {
         const local = readPointCloudSession(taskId)
         let merged = local
+        let taskCameras: ReturnType<typeof parseTaskCameras> = null
 
         if (useBackendTask) {
           try {
@@ -198,6 +216,7 @@ export default function PointCloudAnnotation() {
             if (!cancelled && task?.data_url) {
               setPointCloudUrl(String(task.data_url))
             }
+            taskCameras = parseTaskCameras(task)
             if (!cancelled && typeof task?.ann_type === 'string') {
               if (task.ann_type === 'lidar_seg') {
                 useAnnotationStore.getState().setTool3d('point')
@@ -228,6 +247,7 @@ export default function PointCloudAnnotation() {
           applyPointCloudSessionToStore(merged)
           setLastSavedAt(merged.savedAt)
         }
+        if (taskCameras) useFusionStore.getState().applyTaskCameras(taskCameras)
       } finally {
         if (!cancelled) setHydrated(true)
       }
@@ -242,7 +262,7 @@ export default function PointCloudAnnotation() {
     if (!hydrated) return
     const t = window.setTimeout(() => persistNow(), 500)
     return () => window.clearTimeout(t)
-  }, [boxes3d, labelClasses, taskId, hydrated, persistNow])
+  }, [boxes3d, labelClasses, pointLabels, fusionRev, taskId, hydrated, persistNow])
 
   useEffect(() => {
     if (!hydrated) return
@@ -337,9 +357,10 @@ export default function PointCloudAnnotation() {
             : undefined
         }
       />
-      <div className="flex flex-1 overflow-hidden">
+      <div className="flex flex-1 overflow-hidden min-h-0">
         <AnnotationToolbar />
-        <div className="flex-1 relative overflow-hidden">
+        <div className="flex-1 flex flex-col min-w-0 min-h-0">
+        <div className="flex-1 relative min-h-0 overflow-hidden">
           <Scene3DWorkspace taskId={taskId} pointCloudUrl={pointCloudUrl} />
 
           <div className="absolute top-3 left-1/2 -translate-x-1/2 flex items-center gap-2 z-20 pointer-events-auto">
@@ -348,6 +369,18 @@ export default function PointCloudAnnotation() {
                 点标签 {Object.keys(pointLabels).length}
               </div>
             )}
+            <button
+              type="button"
+              onClick={() => useFusionStore.getState().setEnabled(!fusionEnabled)}
+              className={`px-3 py-1.5 rounded-lg text-xs border backdrop-blur-sm transition-all
+                ${
+                  fusionEnabled
+                    ? 'bg-[#00d4ff]/15 border-[#00d4ff]/40 text-[#00d4ff]'
+                    : 'bg-black/50 border-white/15 text-white/70 hover:text-white'
+                }`}
+            >
+              {fusionEnabled ? '仅点云' : '联合 2D'}
+            </button>
             <button
               onClick={loadAI3D}
               disabled={aiLoading}
@@ -389,6 +422,8 @@ export default function PointCloudAnnotation() {
               <ExportPanel taskId={taskId} onClose={() => setShowExport(false)} />
             </div>
           )}
+        </div>
+        {fusionEnabled && <FusionCameraPanel />}
         </div>
         <RightPanel taskId={taskId} />
       </div>

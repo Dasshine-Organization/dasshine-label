@@ -1,4 +1,5 @@
 import useAnnotationStore, { Box3D, LabelClass } from '../store/annotationStore'
+import { useFusionStore, type FusionSessionSlice } from '../store/fusionAnnotationStore'
 
 export const POINTCLOUD_SESSION_SCHEMA = 'dasshine.pointcloud3d.v1' as const
 
@@ -9,6 +10,8 @@ export interface PointCloudAnnotationSession {
   labelClasses: LabelClass[]
   savedAt: string
   pointLabels?: Record<string, string>
+  /** 缺省表示纯点云。有相机图或手动画的 2D 框时才写入 */
+  fusion?: FusionSessionSlice
 }
 
 export function pointCloudSessionStorageKey(taskId: string) {
@@ -41,7 +44,32 @@ export function writePointCloudSession(session: PointCloudAnnotationSession) {
   }
 }
 
-/** 从任意服务端草稿 JSON 解析为点云会话 */
+function readFusion(payload: Record<string, unknown>): FusionSessionSlice | undefined {
+  const fusion = payload.fusion
+  if (!fusion || typeof fusion !== 'object' || Array.isArray(fusion)) return undefined
+  return JSON.parse(JSON.stringify(fusion)) as FusionSessionSlice
+}
+
+function sessionFromBoxes(
+  taskId: string,
+  payload: Record<string, unknown>,
+  boxes: unknown[],
+): PointCloudAnnotationSession {
+  return {
+    schema: POINTCLOUD_SESSION_SCHEMA,
+    taskId: String(payload.taskId ?? taskId),
+    boxes3d: JSON.parse(JSON.stringify(boxes)) as Box3D[],
+    labelClasses: Array.isArray(payload.labelClasses)
+      ? (JSON.parse(JSON.stringify(payload.labelClasses)) as LabelClass[])
+      : [],
+    savedAt: typeof payload.savedAt === 'string' ? payload.savedAt : new Date().toISOString(),
+    pointLabels:
+      payload.pointLabels && typeof payload.pointLabels === 'object'
+        ? (JSON.parse(JSON.stringify(payload.pointLabels)) as Record<string, string>)
+        : {},
+    ...(readFusion(payload) ? { fusion: readFusion(payload) } : {}),
+  }
+}
 export function parsePointCloudPayload(
   taskId: string,
   payload: Record<string, unknown> | null | undefined,
@@ -51,35 +79,11 @@ export function parsePointCloudPayload(
   const schema = payload.schema as string | undefined
   const boxes = payload.boxes3d
   if (schema === POINTCLOUD_SESSION_SCHEMA && Array.isArray(boxes)) {
-    return {
-      schema: POINTCLOUD_SESSION_SCHEMA,
-      taskId: String(payload.taskId ?? taskId),
-      boxes3d: JSON.parse(JSON.stringify(boxes)) as Box3D[],
-      labelClasses: Array.isArray(payload.labelClasses)
-        ? (JSON.parse(JSON.stringify(payload.labelClasses)) as LabelClass[])
-        : [],
-      savedAt: typeof payload.savedAt === 'string' ? payload.savedAt : new Date().toISOString(),
-      pointLabels:
-        payload.pointLabels && typeof payload.pointLabels === 'object'
-          ? (JSON.parse(JSON.stringify(payload.pointLabels)) as Record<string, string>)
-          : {},
-    }
+    return sessionFromBoxes(taskId, payload, boxes)
   }
 
-  if (Array.isArray(boxes) && boxes.length >= 0) {
-    return {
-      schema: POINTCLOUD_SESSION_SCHEMA,
-      taskId,
-      boxes3d: JSON.parse(JSON.stringify(boxes)) as Box3D[],
-      labelClasses: Array.isArray(payload.labelClasses)
-        ? (JSON.parse(JSON.stringify(payload.labelClasses)) as LabelClass[])
-        : [],
-      savedAt: typeof payload.savedAt === 'string' ? payload.savedAt : new Date().toISOString(),
-      pointLabels:
-        payload.pointLabels && typeof payload.pointLabels === 'object'
-          ? (JSON.parse(JSON.stringify(payload.pointLabels)) as Record<string, string>)
-          : {},
-    }
+  if (Array.isArray(boxes)) {
+    return sessionFromBoxes(taskId, payload, boxes)
   }
 
   return null
@@ -127,6 +131,7 @@ export function applyPointCloudSessionToStore(session: PointCloudAnnotationSessi
     },
   })
   syncPointCloudDraftToStore(session.taskId, session.savedAt, session.boxes3d)
+  if (session.fusion) useFusionStore.getState().hydrate(session.fusion)
 }
 
 export function persistPointCloudSession(
@@ -136,6 +141,7 @@ export function persistPointCloudSession(
 ): string {
   const savedAt = new Date().toISOString()
   const pointLabels = { ...useAnnotationStore.getState().pointLabels }
+  const fusion = useFusionStore.getState().exportSlice()
   const session: PointCloudAnnotationSession = {
     schema: POINTCLOUD_SESSION_SCHEMA,
     taskId,
@@ -143,6 +149,7 @@ export function persistPointCloudSession(
     labelClasses: JSON.parse(JSON.stringify(labelClasses)) as LabelClass[],
     savedAt,
     pointLabels,
+    ...(fusion ? { fusion } : {}),
   }
   writePointCloudSession(session)
   syncPointCloudDraftToStore(taskId, savedAt, session.boxes3d)
@@ -155,6 +162,7 @@ export function persistPointCloudSession(
 
 export function exportPointCloudSessionPayload(taskId: string): PointCloudAnnotationSession | null {
   const { boxes3d, labelClasses, pointLabels } = useAnnotationStore.getState()
+  const fusion = useFusionStore.getState().exportSlice()
   return {
     schema: POINTCLOUD_SESSION_SCHEMA,
     taskId,
@@ -162,6 +170,7 @@ export function exportPointCloudSessionPayload(taskId: string): PointCloudAnnota
     labelClasses: JSON.parse(JSON.stringify(labelClasses)) as LabelClass[],
     savedAt: new Date().toISOString(),
     pointLabels: { ...pointLabels },
+    ...(fusion ? { fusion } : {}),
   }
 }
 
@@ -182,7 +191,25 @@ export function mergePointCloudSessions(
   const localTs = Date.parse(local.savedAt) || 0
   const remoteTs = Date.parse(remote.savedAt) || Date.parse(remoteUpdatedAt ?? '') || 0
 
-  if (remote.boxes3d.length > 0 && local.boxes3d.length === 0) return remote
-  if (local.boxes3d.length > 0 && remote.boxes3d.length === 0) return local
-  return remoteTs >= localTs ? remote : local
+  if (remote.boxes3d.length > 0 && local.boxes3d.length === 0) return keepFusion(remote, local)
+  if (local.boxes3d.length > 0 && remote.boxes3d.length === 0) return keepFusion(local, remote)
+  return keepFusion(remoteTs >= localTs ? remote : local, remoteTs >= localTs ? local : remote)
+}
+
+/** 较新的一份如果没有 2D 关联框，仍保留另一份里已经画过的框 */
+function keepFusion(
+  primary: PointCloudAnnotationSession,
+  secondary: PointCloudAnnotationSession,
+): PointCloudAnnotationSession {
+  if (!secondary.fusion) return primary
+  if (!primary.fusion) return { ...primary, fusion: secondary.fusion }
+  const primaryBoxes = primary.fusion.manualBoxes ?? []
+  const secondaryBoxes = secondary.fusion.manualBoxes ?? []
+  if (!primaryBoxes.length && secondaryBoxes.length) {
+    return {
+      ...primary,
+      fusion: { ...primary.fusion, manualBoxes: secondaryBoxes },
+    }
+  }
+  return primary
 }
