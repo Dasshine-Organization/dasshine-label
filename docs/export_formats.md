@@ -8,6 +8,10 @@
 |------|--------|--------|--------|
 | `image_2d` | `coco` | `yolo` (ZIP) | `voc` (ZIP) |
 | `pointcloud_3d` | `kitti` (ZIP) | `openpcdet` | `csv` |
+
+点云 ZIP：`label_2` 的 2D 框来自关联到主相机（`image_2` / `cam_front` / 第一路）的手动画框；有标定则写 `calib/`，相机图地址写 `image_urls/`，相机、2D 框和点类别写 `fusion/*.json`。OpenPCDet 与 CSV 同样带上这些字段。
+
+导入：点云 ZIP 里主名相同的点云和图像（KITTI 的 `velodyne/000001.bin` + `image_2/000001.png`，或同一目录一帧）合成一道任务，`data.cameras` 带 `image_url`，若有 `calib.txt` 则写入 `intrinsics` 与 `lidar_to_camera`。配不上的图像不会拆成独立题目。
 | `nlp` | `jsonl` | `conll` | `csv` |
 | `audio` | `jsonl` | `rttm` | `csv` |
 | `video` | `jsonl` | `webvtt` | `csv` |

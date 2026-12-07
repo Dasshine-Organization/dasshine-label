@@ -129,7 +129,7 @@ chmod +x deploy.sh
 
 改过 `PUBLIC_URL` 后必须重新 `./deploy.sh up -d`，前端镜像会按该地址重建。前面再套一层 HTTPS 反代时，把 `PUBLIC_URL` 设成 `https://域名`，并让反代带上 `X-Forwarded-Proto`。对象存储用 `STORAGE_BACKEND=s3`。创建管理员后可把 `AUTH_REGISTER_ENABLED=false` 关掉公开注册。
 
-点云与图像联合标注不需要额外服务：没有相机图时是纯点云；任务 `data.cameras` / `data.images` 里有图像时自动进入联合模式，也可以在 3D 工作台手动打开「联合 2D」。
+点云与图像联合标注不需要额外服务：没有相机图时是纯点云；任务 `data.cameras` / `data.images` 里有图像时自动进入联合模式，也可以在 3D 工作台手动打开「联合 2D」。ZIP 里主名相同的点云和相机图（可带 KITTI `calib.txt`）会收成一道任务再分发。导出的 KITTI、OpenPCDet 和 CSV 会带上关联的 2D 框、相机和标定。
 
 ```bash
 ./deploy.sh ps

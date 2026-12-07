@@ -44,7 +44,7 @@ python scripts/seed_category_projects.py
 | 类别 | 推荐导入方式 |
 |------|----------------|
 | image_2d | 本地图片 / ZIP / COCO / YOLO |
-| pointcloud_3d | URL 列表 / ZIP（`.pcd/.bin/.ply`） |
+| pointcloud_3d | URL 列表 / ZIP（`.pcd/.bin/.ply`，与同名相机图、calib 合成一题） |
 | video | URL 列表 / ZIP |
 | audio | URL / ZIP / 文本 |
 | nlp | 文本 / CSV / JSONL |

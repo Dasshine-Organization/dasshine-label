@@ -268,7 +268,7 @@ def _extract_modality_preview(
 
 
 def _extract_pointcloud_preview(task: Task, ann: Optional[Annotation]) -> Optional[Dict[str, Any]]:
-    """点云审核预览：点云 URL + boxes3d。"""
+    """点云审核预览：点云、3D 框，以及联合标注的相机图和 2D 框。"""
     data = task.data if isinstance(task.data, dict) else {}
     payload = ann.data if ann and isinstance(ann.data, dict) else {}
     session = payload.get("session") if isinstance(payload.get("session"), dict) else payload
@@ -278,17 +278,27 @@ def _extract_pointcloud_preview(task: Task, ann: Optional[Annotation]) -> Option
         if isinstance(raw, list):
             boxes = [b for b in raw if isinstance(b, dict)]
     url = task.data_url or data.get("point_cloud_url") or data.get("url")
-    if not url and not boxes:
+    cameras = data.get("cameras") if isinstance(data.get("cameras"), list) else []
+    manual_boxes: List[Dict[str, Any]] = []
+    session_dict = session if isinstance(session, dict) else {}
+    fusion = session_dict.get("fusion") if isinstance(session_dict.get("fusion"), dict) else {}
+    if isinstance(fusion.get("cameras"), list) and fusion.get("cameras"):
+        cameras = fusion["cameras"]
+    raw_boxes = fusion.get("manualBoxes") or fusion.get("boxes2d") or []
+    if isinstance(raw_boxes, list):
+        manual_boxes = [b for b in raw_boxes if isinstance(b, dict)][:400]
+    if not url and not boxes and not cameras:
         return None
-    session_payload = payload.get("session") if isinstance(payload.get("session"), dict) else payload
     point_labels = {}
-    if isinstance(session_payload, dict) and isinstance(session_payload.get("pointLabels"), dict):
-        point_labels = session_payload["pointLabels"]
+    if isinstance(session_dict.get("pointLabels"), dict):
+        point_labels = session_dict["pointLabels"]
     return {
         "point_cloud_url": url,
         "boxes3d": boxes[:200],
         "box_count": len(boxes),
         "point_label_count": len(point_labels),
+        "cameras": cameras[:12],
+        "manual_boxes": manual_boxes,
     }
 
 

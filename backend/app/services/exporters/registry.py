@@ -60,9 +60,9 @@ FORMATS_BY_CATEGORY: Dict[str, List[FormatMeta]] = {
         FormatMeta("voc", "Pascal VOC", "zip", "VOC Annotations XML ZIP"),
     ],
     "pointcloud_3d": [
-        FormatMeta("kitti", "KITTI", "zip", "KITTI label_2 ZIP"),
-        FormatMeta("openpcdet", "OpenPCDet", "json", "OpenPCDet-lite infos JSON"),
-        FormatMeta("csv", "CSV", "csv", "3D boxes 表格"),
+        FormatMeta("kitti", "KITTI", "zip", "KITTI label_2 + 2D 框 + calib"),
+        FormatMeta("openpcdet", "OpenPCDet", "json", "OpenPCDet infos，含相机与 2D 框"),
+        FormatMeta("csv", "CSV", "csv", "3D 框与关联 2D 框"),
     ],
     "nlp": [
         FormatMeta("jsonl", "JSONL", "jsonl", "文本 + spans/分类 JSONL"),

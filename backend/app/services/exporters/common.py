@@ -170,6 +170,7 @@ def extract_boxes3d(task: Any) -> List[Dict[str, Any]]:
                 rot = b.get("rotation") or {}
                 out.append(
                     {
+                        "id": b.get("id"),
                         "label": str(b.get("label") or "Unknown"),
                         "x": float(center.get("x", 0)),
                         "y": float(center.get("y", 0)),
@@ -202,6 +203,72 @@ def extract_boxes3d(task: Any) -> List[Dict[str, Any]]:
     return out
 
 
+def extract_fusion(task: Any) -> Dict[str, Any]:
+    """联合标注：相机（任务数据或会话）、手动画的 2D 框、点类别。"""
+    data = getattr(task, "data", None) or {}
+    if not isinstance(data, dict):
+        data = {}
+    cameras = data.get("cameras") if isinstance(data.get("cameras"), list) else []
+    manual: List[Dict[str, Any]] = []
+    point_labels: Dict[str, Any] = {}
+    cid = getattr(task, "canonical_annotation_id", None)
+    anns = latest_anns(task)
+    if cid:
+        anns = [a for a in (task.annotations or []) if getattr(a, "id", None) == cid] or anns
+    for ann in anns:
+        payload = ann_payload(ann)
+        if not isinstance(payload, dict):
+            continue
+        session = payload.get("session") if isinstance(payload.get("session"), dict) else payload
+        if not isinstance(session, dict):
+            continue
+        fusion = session.get("fusion") if isinstance(session.get("fusion"), dict) else {}
+        if isinstance(fusion.get("cameras"), list) and fusion.get("cameras"):
+            cameras = fusion["cameras"]
+        boxes = fusion.get("manualBoxes") or fusion.get("boxes2d") or []
+        if isinstance(boxes, list):
+            manual = [b for b in boxes if isinstance(b, dict)]
+        labels = session.get("pointLabels")
+        if isinstance(labels, dict):
+            point_labels = labels
+        if manual or cameras or point_labels:
+            break
+    return {"cameras": cameras, "manual_boxes": manual, "point_labels": point_labels}
+
+
+def _primary_camera_id(cameras: List[Dict[str, Any]]) -> Optional[str]:
+    for cam in cameras:
+        cid = str(cam.get("id") or "")
+        if cid in {"image_2", "cam_front", "cam0", "front"} or "front" in cid:
+            return cid
+    if cameras:
+        return str(cameras[0].get("id") or "")
+    return None
+
+
+def kitti_bbox2d(box_id: Any, fusion: Dict[str, Any]) -> tuple:
+    """关联到主相机的手动画框，转成 KITTI left,top,right,bottom。没有则全 0。"""
+    cam_id = _primary_camera_id(fusion.get("cameras") or [])
+    for box in fusion.get("manual_boxes") or []:
+        linked = box.get("box3dId") if box.get("box3dId") is not None else box.get("box3d_id")
+        if box_id is not None and linked is not None and str(linked) != str(box_id):
+            continue
+        box_cam = str(box.get("cameraId") or box.get("camera_id") or "")
+        if cam_id and box_cam and box_cam != cam_id:
+            continue
+        try:
+            x = float(box.get("x") or 0)
+            y = float(box.get("y") or 0)
+            w = float(box.get("w") or box.get("width") or 0)
+            h = float(box.get("h") or box.get("height") or 0)
+        except (TypeError, ValueError):
+            continue
+        if w <= 0 or h <= 0:
+            continue
+        return x, y, x + w, y + h
+    return 0.0, 0.0, 0.0, 0.0
+
+
 # re-export for exporters
 __all__ = [
     "ann_payload",
@@ -212,6 +279,8 @@ __all__ = [
     "dumps_jsonl",
     "extract_boxes2d",
     "extract_boxes3d",
+    "extract_fusion",
+    "kitti_bbox2d",
     "iter_frame_boxes",
     "latest_anns",
     "modality_annotation",

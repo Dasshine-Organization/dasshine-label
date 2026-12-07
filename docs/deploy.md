@@ -77,6 +77,8 @@ chmod +x deploy.sh
 
 `intrinsics` 为 3×3 或 `[fx, fy, cx, cy]`。`lidar_to_camera` 为 4×4 行主序矩阵（相机系 X 右、Y 下、Z 朝前）。没有标定就用内置虚拟相机，投影只作参考，手动画的关联框会保存。
 
+上传 ZIP 时，主名相同的点云和图像会收成一道待分发任务。KITTI 目录（`velodyne/`、`image_2/`、`calib.txt`）会把 `P2` 和 `Tr_velo_to_cam` 写进相机字段。导出的 KITTI / OpenPCDet / CSV 会带上这些 2D 框和标定，审核预览也会显示相机图。
+
 ## 生产必对齐变量
 
 | 变量 | 作用 | 注意 |

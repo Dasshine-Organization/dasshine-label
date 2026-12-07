@@ -78,6 +78,8 @@ type ReviewDetail = {
     boxes3d?: Array<Record<string, unknown>>
     box_count?: number
     point_label_count?: number
+    cameras?: Array<Record<string, unknown>>
+    manual_boxes?: Array<Record<string, unknown>>
   } | null
   annotation_id?: string
   canonical_annotation_id?: string | null
@@ -121,6 +123,55 @@ function boxStyle(ann: ReviewDetail['annotations2d'][0], imgW: number, imgH: num
     height: `${(h / imgH) * 100}%`,
     borderColor: ann.color || '#a78bfa',
   }
+}
+
+function ReviewFusionCamera({
+  camera,
+  boxes,
+}: {
+  camera: Record<string, unknown>
+  boxes: Array<Record<string, unknown>>
+}) {
+  const [size, setSize] = useState({
+    w: Number(camera.width) || 0,
+    h: Number(camera.height) || 0,
+  })
+  const id = String(camera.id || '')
+  const src = String(camera.image_url || camera.imageUrl || '')
+  return (
+    <div className="relative shrink-0 w-56 bg-black">
+      {src ? (
+        <img
+          src={src}
+          alt={id}
+          className="w-full h-auto block"
+          onLoad={(e) =>
+            setSize({
+              w: e.currentTarget.naturalWidth || size.w,
+              h: e.currentTarget.naturalHeight || size.h,
+            })
+          }
+        />
+      ) : null}
+      {size.w > 0 &&
+        size.h > 0 &&
+        boxes.map((b, i) => (
+          <div
+            key={String(b.id || i)}
+            className="absolute border border-amber-300 pointer-events-none"
+            style={{
+              left: `${((Number(b.x) || 0) / size.w) * 100}%`,
+              top: `${((Number(b.y) || 0) / size.h) * 100}%`,
+              width: `${((Number(b.w) || 0) / size.w) * 100}%`,
+              height: `${((Number(b.h) || 0) / size.h) * 100}%`,
+            }}
+          />
+        ))}
+      <div className="absolute bottom-1 left-1 text-[10px] text-white/80 bg-black/50 px-1 rounded">
+        {String(camera.name || id || 'camera')}
+      </div>
+    </div>
+  )
 }
 
 function asReviewBoxes3d(raw: unknown): Box3D[] {
@@ -492,15 +543,28 @@ export default function ReviewQueue() {
                     )}
                   </div>
                 ) : view.pointcloud_preview ? (
-                  <div className="w-full h-full min-h-[320px]">
-                    <Scene3DWorkspace
-                      taskId={String(view.id)}
-                      pointCloudUrl={
-                        view.pointcloud_preview.point_cloud_url || view.data_url
-                      }
-                      readOnly
-                      boxesOverride={asReviewBoxes3d(view.pointcloud_preview.boxes3d)}
-                    />
+                  <div className="w-full h-full min-h-[320px] flex flex-col">
+                    <div className="flex-1 min-h-[240px]">
+                      <Scene3DWorkspace
+                        taskId={String(view.id)}
+                        pointCloudUrl={
+                          view.pointcloud_preview.point_cloud_url || view.data_url
+                        }
+                        readOnly
+                        boxesOverride={asReviewBoxes3d(view.pointcloud_preview.boxes3d)}
+                      />
+                    </div>
+                    {(view.pointcloud_preview.cameras || []).length > 0 && (
+                      <div className="flex gap-2 overflow-x-auto p-2 border-t border-white/10 bg-black/40 max-h-44">
+                        {(view.pointcloud_preview.cameras || []).map((cam, i) => {
+                          const id = String(cam.id || i)
+                          const boxes = (view.pointcloud_preview?.manual_boxes || []).filter(
+                            (b) => String(b.cameraId || b.camera_id || '') === id,
+                          )
+                          return <ReviewFusionCamera key={id} camera={cam} boxes={boxes} />
+                        })}
+                      </div>
+                    )}
                   </div>
                 ) : view.modality_preview && !view.data_url ? (
                   <div className="w-full h-full p-4 overflow-y-auto text-xs text-white/70 space-y-2">
