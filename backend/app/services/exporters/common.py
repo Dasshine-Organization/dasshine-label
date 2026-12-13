@@ -12,7 +12,7 @@ from app.services.coco_export import bbox_xywh, iter_frame_boxes
 
 
 def latest_anns(task: Any) -> List[Any]:
-    return [a for a in (task.annotations or []) if getattr(a, "is_latest", True)]
+    return [a for a in (getattr(task, "annotations", None) or []) if getattr(a, "is_latest", True)]
 
 
 def ann_payload(ann: Any) -> Dict[str, Any]:
@@ -148,9 +148,7 @@ def extract_boxes2d(task: Any) -> List[Dict[str, Any]]:
     return boxes
 
 
-def extract_boxes3d(task: Any) -> List[Dict[str, Any]]:
-    """统一 boxes3d session 与 CRUD cuboid。"""
-    out: List[Dict[str, Any]] = []
+def _pointcloud_session(task: Any) -> Dict[str, Any]:
     cid = getattr(task, "canonical_annotation_id", None)
     anns = latest_anns(task)
     if cid:
@@ -158,31 +156,152 @@ def extract_boxes3d(task: Any) -> List[Dict[str, Any]]:
     for ann in anns:
         payload = ann_payload(ann)
         session = payload.get("session") if isinstance(payload.get("session"), dict) else payload
-        boxes = []
         if isinstance(session, dict):
-            boxes = session.get("boxes3d") or []
-        if isinstance(boxes, list) and boxes:
-            for b in boxes:
-                if not isinstance(b, dict):
-                    continue
-                center = b.get("center") or {}
-                size = b.get("size") or {}
-                rot = b.get("rotation") or {}
-                out.append(
-                    {
-                        "id": b.get("id"),
-                        "label": str(b.get("label") or "Unknown"),
-                        "x": float(center.get("x", 0)),
-                        "y": float(center.get("y", 0)),
-                        "z": float(center.get("z", 0)),
-                        "dx": float(size.get("x") or size.get("width") or size.get("l") or 0),
-                        "dy": float(size.get("y") or size.get("height") or size.get("h") or 0),
-                        "dz": float(size.get("z") or size.get("depth") or size.get("w") or 0),
-                        "yaw": float(rot.get("z") or rot.get("yaw") or 0),
-                        "score": b.get("score"),
-                    }
-                )
-            continue
+            return session
+    return {}
+
+
+def _normalize_box3d(raw: Dict[str, Any], frame_index: int) -> Dict[str, Any]:
+    center = raw.get("center") or {}
+    size = raw.get("size") or {}
+    rot = raw.get("rotation") or {}
+    track = raw.get("trackId")
+    if track is None:
+        track = raw.get("track_id")
+    track_id = None
+    if isinstance(track, bool):
+        track_id = None
+    elif isinstance(track, (int, float)):
+        track_id = int(track)
+    return {
+        "id": raw.get("id"),
+        "label": str(raw.get("label") or "Unknown"),
+        "x": float(center.get("x", 0) or 0),
+        "y": float(center.get("y", 0) or 0),
+        "z": float(center.get("z", 0) or 0),
+        "dx": float(size.get("x") or size.get("width") or size.get("l") or 0),
+        "dy": float(size.get("y") or size.get("height") or size.get("h") or 0),
+        "dz": float(size.get("z") or size.get("depth") or size.get("w") or 0),
+        "yaw": float(rot.get("z") or rot.get("yaw") or 0),
+        "score": raw.get("score"),
+        "frame_index": frame_index,
+        "track_id": track_id,
+    }
+
+
+def _frame_stem(task: Any, task_frame: Any, index: int, used: set) -> str:
+    name = ""
+    if isinstance(task_frame, dict):
+        name = str(task_frame.get("filename") or task_frame.get("file_name") or task_frame.get("key") or "")
+    if not name and index == 0:
+        name = task_file_name(task)
+    if not name:
+        name = f"frame_{index:06d}"
+    stem = name.rsplit(".", 1)[0] or f"frame_{index:06d}"
+    unique = stem
+    n = 2
+    while unique in used:
+        unique = f"{stem}_{n}"
+        n += 1
+    used.add(unique)
+    return unique
+
+
+def _frame_fusion(
+    task: Any,
+    session: Dict[str, Any],
+    index: int,
+    ann_frame: Optional[Dict[str, Any]],
+    task_frame: Any,
+    use_session_defaults: bool,
+) -> Dict[str, Any]:
+    data = getattr(task, "data", None) or {}
+    if not isinstance(data, dict):
+        data = {}
+    cameras: List[Dict[str, Any]] = []
+    if isinstance(task_frame, dict) and isinstance(task_frame.get("cameras"), list):
+        cameras = [c for c in task_frame["cameras"] if isinstance(c, dict)]
+    elif index == 0 and isinstance(data.get("cameras"), list):
+        cameras = [c for c in data["cameras"] if isinstance(c, dict)]
+    manual: List[Dict[str, Any]] = []
+    point_labels: Dict[str, Any] = {}
+    fusion = ann_frame.get("fusion") if isinstance(ann_frame, dict) and isinstance(ann_frame.get("fusion"), dict) else {}
+    if not fusion and use_session_defaults and isinstance(session.get("fusion"), dict):
+        fusion = session["fusion"]
+    if isinstance(fusion.get("cameras"), list) and fusion.get("cameras"):
+        cameras = [c for c in fusion["cameras"] if isinstance(c, dict)]
+    boxes = fusion.get("manualBoxes") or fusion.get("boxes2d") or []
+    if isinstance(boxes, list):
+        manual = [b for b in boxes if isinstance(b, dict)]
+    if isinstance(ann_frame, dict) and isinstance(ann_frame.get("pointLabels"), dict):
+        point_labels = ann_frame["pointLabels"]
+    elif use_session_defaults and isinstance(session.get("pointLabels"), dict):
+        point_labels = session["pointLabels"]
+    return {"cameras": cameras, "manual_boxes": manual, "point_labels": point_labels}
+
+
+def iter_pointcloud_frames(task: Any) -> List[Dict[str, Any]]:
+    """按帧展开点云标注。没有序列时退回单帧 boxes3d。"""
+    session = _pointcloud_session(task)
+    data = getattr(task, "data", None) or {}
+    if not isinstance(data, dict):
+        data = {}
+    task_frames = data.get("frames") if isinstance(data.get("frames"), list) else []
+    ann_frames = session.get("frames") if isinstance(session.get("frames"), list) else []
+    count = max(len(task_frames), len(ann_frames), 1)
+    used: set = set()
+    rows: List[Dict[str, Any]] = []
+    for index in range(count):
+        task_frame = task_frames[index] if index < len(task_frames) else None
+        ann_frame = ann_frames[index] if index < len(ann_frames) and isinstance(ann_frames[index], dict) else None
+        raw_boxes: List[Any] = []
+        if isinstance(ann_frame, dict) and isinstance(ann_frame.get("boxes3d"), list):
+            raw_boxes = ann_frame["boxes3d"]
+        elif not ann_frames and index == 0 and isinstance(session.get("boxes3d"), list):
+            raw_boxes = session["boxes3d"]
+        use_defaults = ann_frame is None and not ann_frames and index == 0
+        fusion = _frame_fusion(task, session, index, ann_frame, task_frame, use_defaults)
+        url = None
+        if isinstance(task_frame, dict):
+            url = task_frame.get("point_cloud_url") or task_frame.get("data_url") or task_frame.get("url")
+        if not url and index == 0:
+            url = getattr(task, "data_url", None)
+        boxes = [_normalize_box3d(b, index) for b in raw_boxes if isinstance(b, dict)]
+        stem = _frame_stem(task, task_frame, index, used)
+        file_name = ""
+        if isinstance(task_frame, dict):
+            file_name = str(task_frame.get("filename") or task_frame.get("file_name") or "")
+        if not file_name and index == 0:
+            file_name = task_file_name(task)
+        if not file_name:
+            file_name = stem
+        rows.append(
+            {
+                "index": index,
+                "stem": stem,
+                "file_name": file_name,
+                "data_url": url,
+                "raw_boxes": [b for b in raw_boxes if isinstance(b, dict)],
+                "boxes": boxes,
+                "fusion": fusion,
+            }
+        )
+    return rows
+
+
+def extract_boxes3d(task: Any) -> List[Dict[str, Any]]:
+    """统一 boxes3d session 与 CRUD cuboid。序列任务会把各帧的框摊平，并带上 frame_index / track_id。"""
+    out: List[Dict[str, Any]] = []
+    for frame in iter_pointcloud_frames(task):
+        out.extend(frame["boxes"])
+    if out:
+        return out
+    cid = getattr(task, "canonical_annotation_id", None)
+    anns = latest_anns(task)
+    if cid:
+        anns = [a for a in (task.annotations or []) if getattr(a, "id", None) == cid] or anns
+    for ann in anns:
+        payload = ann_payload(ann)
         if payload.get("type") == "cuboid":
             pos = payload.get("position") or {}
             size = payload.get("size") or {}
@@ -198,6 +317,8 @@ def extract_boxes3d(task: Any) -> List[Dict[str, Any]]:
                     "dz": float(size.get("width") or size.get("z") or 0),
                     "yaw": float(rot.get("yaw") or rot.get("z") or 0),
                     "score": payload.get("score"),
+                    "frame_index": 0,
+                    "track_id": None,
                 }
             )
     return out
@@ -280,6 +401,7 @@ __all__ = [
     "extract_boxes2d",
     "extract_boxes3d",
     "extract_fusion",
+    "iter_pointcloud_frames",
     "kitti_bbox2d",
     "iter_frame_boxes",
     "latest_anns",

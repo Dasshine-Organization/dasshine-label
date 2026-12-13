@@ -29,7 +29,24 @@ def _frames_have_labels(payload: Dict[str, Any]) -> bool:
 
 def _boxes3d_have_labels(payload: Dict[str, Any]) -> bool:
     boxes = payload.get("boxes3d")
-    return isinstance(boxes, list) and len(boxes) > 0
+    if isinstance(boxes, list) and len(boxes) > 0:
+        return True
+    frames = payload.get("frames")
+    if isinstance(frames, list):
+        for frame in frames:
+            if not isinstance(frame, dict):
+                continue
+            nested = frame.get("boxes3d")
+            if isinstance(nested, list) and len(nested) > 0:
+                return True
+            points = frame.get("pointLabels")
+            if isinstance(points, dict) and len(points) > 0:
+                return True
+            fusion = frame.get("fusion") if isinstance(frame.get("fusion"), dict) else {}
+            manual = fusion.get("manualBoxes") or fusion.get("boxes2d") or []
+            if isinstance(manual, list) and len(manual) > 0:
+                return True
+    return False
 
 
 def _payload_has_work(payload: Dict[str, Any]) -> bool:
@@ -42,7 +59,12 @@ def _payload_has_work(payload: Dict[str, Any]) -> bool:
     points = payload.get("pointLabels")
     if isinstance(points, dict) and len(points) > 0:
         return True
-    return _frames_have_labels(payload) or _boxes3d_have_labels(payload)
+    if _frames_have_labels(payload) or _boxes3d_have_labels(payload):
+        return True
+    session = payload.get("session")
+    if isinstance(session, dict):
+        return _payload_has_work(session)
+    return False
 
 
 def ensure_task_assignee(db: Session, task: Task, user: User) -> None:

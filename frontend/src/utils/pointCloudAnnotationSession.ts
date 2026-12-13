@@ -1,10 +1,13 @@
 import useAnnotationStore, { Box3D, LabelClass } from '../store/annotationStore'
-import { useFusionStore, type FusionSessionSlice } from '../store/fusionAnnotationStore'
+import type { FusionSessionSlice } from '../store/fusionAnnotationStore'
+import { usePointCloudSceneStore } from '../store/pointCloudSceneStore'
+import type { SceneFrameLabels, SceneFrameSource } from './pointCloudScene'
 
 export const POINTCLOUD_SESSION_SCHEMA = 'dasshine.pointcloud3d.v1' as const
+export const POINTCLOUD_SESSION_SCHEMA_V2 = 'dasshine.pointcloud3d.v2' as const
 
 export interface PointCloudAnnotationSession {
-  schema: typeof POINTCLOUD_SESSION_SCHEMA
+  schema: typeof POINTCLOUD_SESSION_SCHEMA | typeof POINTCLOUD_SESSION_SCHEMA_V2
   taskId: string
   boxes3d: Box3D[]
   labelClasses: LabelClass[]
@@ -12,6 +15,9 @@ export interface PointCloudAnnotationSession {
   pointLabels?: Record<string, string>
   /** 缺省表示纯点云。有相机图或手动画的 2D 框时才写入 */
   fusion?: FusionSessionSlice
+  /** 多帧序列才写入。boxes3d 始终是当前帧的镜像 */
+  frameIndex?: number
+  frames?: SceneFrameLabels[]
 }
 
 export function pointCloudSessionStorageKey(taskId: string) {
@@ -27,7 +33,8 @@ export function readPointCloudSession(taskId: string): PointCloudAnnotationSessi
     const raw = localStorage.getItem(pointCloudSessionStorageKey(taskId))
     if (!raw) return null
     const data = JSON.parse(raw) as Partial<PointCloudAnnotationSession>
-    if (data.schema === POINTCLOUD_SESSION_SCHEMA && data.taskId === taskId && Array.isArray(data.boxes3d)) {
+    const schemaOk = data.schema === POINTCLOUD_SESSION_SCHEMA || data.schema === POINTCLOUD_SESSION_SCHEMA_V2
+    if (schemaOk && data.taskId === taskId && (Array.isArray(data.boxes3d) || Array.isArray(data.frames))) {
       return data as PointCloudAnnotationSession
     }
   } catch {
@@ -50,13 +57,38 @@ function readFusion(payload: Record<string, unknown>): FusionSessionSlice | unde
   return JSON.parse(JSON.stringify(fusion)) as FusionSessionSlice
 }
 
+function readFrames(payload: Record<string, unknown>): SceneFrameLabels[] | undefined {
+  if (!Array.isArray(payload.frames)) return undefined
+  const frames: SceneFrameLabels[] = []
+  for (const item of payload.frames) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+    const record = item as Record<string, unknown>
+    const boxes = Array.isArray(record.boxes3d) ? record.boxes3d : []
+    frames.push({
+      index: frames.length,
+      boxes3d: JSON.parse(JSON.stringify(boxes)) as Box3D[],
+      pointLabels:
+        record.pointLabels && typeof record.pointLabels === 'object' && !Array.isArray(record.pointLabels)
+          ? (JSON.parse(JSON.stringify(record.pointLabels)) as Record<string, string>)
+          : {},
+      ...(readFusion(record) ? { fusion: readFusion(record) } : {}),
+    })
+  }
+  return frames.length ? frames : undefined
+}
+
 function sessionFromBoxes(
   taskId: string,
   payload: Record<string, unknown>,
   boxes: unknown[],
 ): PointCloudAnnotationSession {
+  const frames = readFrames(payload)
+  const frameIndex = typeof payload.frameIndex === 'number' ? payload.frameIndex : undefined
+  const multi = Boolean(frames && frames.length > 1)
   return {
-    schema: POINTCLOUD_SESSION_SCHEMA,
+    schema: multi || payload.schema === POINTCLOUD_SESSION_SCHEMA_V2
+      ? POINTCLOUD_SESSION_SCHEMA_V2
+      : POINTCLOUD_SESSION_SCHEMA,
     taskId: String(payload.taskId ?? taskId),
     boxes3d: JSON.parse(JSON.stringify(boxes)) as Box3D[],
     labelClasses: Array.isArray(payload.labelClasses)
@@ -68,6 +100,7 @@ function sessionFromBoxes(
         ? (JSON.parse(JSON.stringify(payload.pointLabels)) as Record<string, string>)
         : {},
     ...(readFusion(payload) ? { fusion: readFusion(payload) } : {}),
+    ...(frames ? { frames, frameIndex: frameIndex ?? 0 } : {}),
   }
 }
 export function parsePointCloudPayload(
@@ -77,13 +110,17 @@ export function parsePointCloudPayload(
   if (!payload || typeof payload !== 'object') return null
 
   const schema = payload.schema as string | undefined
-  const boxes = payload.boxes3d
-  if (schema === POINTCLOUD_SESSION_SCHEMA && Array.isArray(boxes)) {
+  const frames = readFrames(payload)
+  const boxes = Array.isArray(payload.boxes3d)
+    ? payload.boxes3d
+    : frames?.[typeof payload.frameIndex === 'number' ? payload.frameIndex : 0]?.boxes3d
+  const knownSchema = schema === POINTCLOUD_SESSION_SCHEMA || schema === POINTCLOUD_SESSION_SCHEMA_V2
+  if ((knownSchema || frames) && Array.isArray(boxes)) {
     return sessionFromBoxes(taskId, payload, boxes)
   }
 
-  if (Array.isArray(boxes)) {
-    return sessionFromBoxes(taskId, payload, boxes)
+  if (Array.isArray(payload.boxes3d)) {
+    return sessionFromBoxes(taskId, payload, payload.boxes3d)
   }
 
   return null
@@ -109,14 +146,12 @@ export function syncPointCloudDraftToStore(taskId: string, savedAt: string, boxe
   })
 }
 
-export function applyPointCloudSessionToStore(session: PointCloudAnnotationSession) {
+export function applyPointCloudSessionToStore(
+  session: PointCloudAnnotationSession,
+  sources: SceneFrameSource[],
+) {
   const meta = useAnnotationStore.getState().autoSaveMeta
   useAnnotationStore.setState({
-    boxes3d: JSON.parse(JSON.stringify(session.boxes3d)) as Box3D[],
-    selectedIds3d: [],
-    past: [],
-    future: [],
-    pointLabels: session.pointLabels ? { ...session.pointLabels } : {},
     ...(session.labelClasses?.length
       ? {
           labelClasses: JSON.parse(JSON.stringify(session.labelClasses)) as LabelClass[],
@@ -130,52 +165,60 @@ export function applyPointCloudSessionToStore(session: PointCloudAnnotationSessi
       error: null,
     },
   })
-  syncPointCloudDraftToStore(session.taskId, session.savedAt, session.boxes3d)
-  if (session.fusion) useFusionStore.getState().hydrate(session.fusion)
+  usePointCloudSceneStore.getState().hydrate(session, sources)
+  const scene = usePointCloudSceneStore.getState()
+  const boxes = scene.labels[scene.frameIndex]?.boxes3d ?? session.boxes3d
+  syncPointCloudDraftToStore(session.taskId, session.savedAt, boxes)
 }
 
-export function persistPointCloudSession(
-  taskId: string,
-  boxes3d: Box3D[],
-  labelClasses: LabelClass[],
-): string {
+function captureSession(taskId: string): PointCloudAnnotationSession {
+  usePointCloudSceneStore.getState().commitCurrent()
+  const scene = usePointCloudSceneStore.getState()
+  const { labelClasses } = useAnnotationStore.getState()
+  const current = scene.labels[scene.frameIndex]
+  const multi = scene.sources.length > 1
   const savedAt = new Date().toISOString()
-  const pointLabels = { ...useAnnotationStore.getState().pointLabels }
-  const fusion = useFusionStore.getState().exportSlice()
-  const session: PointCloudAnnotationSession = {
-    schema: POINTCLOUD_SESSION_SCHEMA,
+  return {
+    schema: multi ? POINTCLOUD_SESSION_SCHEMA_V2 : POINTCLOUD_SESSION_SCHEMA,
     taskId,
-    boxes3d: JSON.parse(JSON.stringify(boxes3d)) as Box3D[],
+    boxes3d: JSON.parse(JSON.stringify(current?.boxes3d ?? [])) as Box3D[],
     labelClasses: JSON.parse(JSON.stringify(labelClasses)) as LabelClass[],
     savedAt,
-    pointLabels,
-    ...(fusion ? { fusion } : {}),
+    pointLabels: { ...(current?.pointLabels ?? {}) },
+    ...(current?.fusion ? { fusion: JSON.parse(JSON.stringify(current.fusion)) as FusionSessionSlice } : {}),
+    ...(multi
+      ? {
+          frameIndex: scene.frameIndex,
+          frames: JSON.parse(JSON.stringify(scene.labels)) as SceneFrameLabels[],
+        }
+      : {}),
   }
+}
+
+export function persistPointCloudSession(taskId: string): string {
+  const session = captureSession(taskId)
   writePointCloudSession(session)
-  syncPointCloudDraftToStore(taskId, savedAt, session.boxes3d)
+  syncPointCloudDraftToStore(taskId, session.savedAt, session.boxes3d)
   const meta = useAnnotationStore.getState().autoSaveMeta
   useAnnotationStore.setState({
-    autoSaveMeta: { ...meta, isDirty: false, lastSavedAt: savedAt, error: null },
+    autoSaveMeta: { ...meta, isDirty: false, lastSavedAt: session.savedAt, error: null },
   })
-  return savedAt
+  return session.savedAt
 }
 
 export function exportPointCloudSessionPayload(taskId: string): PointCloudAnnotationSession | null {
-  const { boxes3d, labelClasses, pointLabels } = useAnnotationStore.getState()
-  const fusion = useFusionStore.getState().exportSlice()
-  return {
-    schema: POINTCLOUD_SESSION_SCHEMA,
-    taskId,
-    boxes3d: JSON.parse(JSON.stringify(boxes3d)) as Box3D[],
-    labelClasses: JSON.parse(JSON.stringify(labelClasses)) as LabelClass[],
-    savedAt: new Date().toISOString(),
-    pointLabels: { ...pointLabels },
-    ...(fusion ? { fusion } : {}),
-  }
+  return captureSession(taskId)
 }
 
 export function countPointCloudLabeled(boxes3d: Box3D[]): number {
-  return boxes3d.length > 0 ? 1 : 0
+  const scene = usePointCloudSceneStore.getState()
+  if (scene.sources.length <= 1) return boxes3d.length > 0 || Object.keys(useAnnotationStore.getState().pointLabels).length > 0 ? 1 : 0
+  const pointsNow = useAnnotationStore.getState().pointLabels
+  return scene.labels.filter((frame, index) => {
+    const boxes = index === scene.frameIndex ? boxes3d : frame.boxes3d
+    const points = index === scene.frameIndex ? pointsNow : frame.pointLabels
+    return boxes.length > 0 || Object.keys(points ?? {}).length > 0
+  }).length
 }
 
 /** 合并本地与服务端草稿，优先较新的 savedAt；服务端有框时优先保证框不丢 */
@@ -191,9 +234,18 @@ export function mergePointCloudSessions(
   const localTs = Date.parse(local.savedAt) || 0
   const remoteTs = Date.parse(remote.savedAt) || Date.parse(remoteUpdatedAt ?? '') || 0
 
-  if (remote.boxes3d.length > 0 && local.boxes3d.length === 0) return keepFusion(remote, local)
-  if (local.boxes3d.length > 0 && remote.boxes3d.length === 0) return keepFusion(local, remote)
+  const remoteCount = sceneBoxCount(remote)
+  const localCount = sceneBoxCount(local)
+  if (remoteCount > 0 && localCount === 0) return keepFusion(remote, local)
+  if (localCount > 0 && remoteCount === 0) return keepFusion(local, remote)
   return keepFusion(remoteTs >= localTs ? remote : local, remoteTs >= localTs ? local : remote)
+}
+
+function sceneBoxCount(session: PointCloudAnnotationSession): number {
+  if (session.frames?.length) {
+    return session.frames.reduce((sum, frame) => sum + (frame.boxes3d?.length ?? 0), 0)
+  }
+  return session.boxes3d.length
 }
 
 /** 较新的一份如果没有 2D 关联框，仍保留另一份里已经画过的框 */

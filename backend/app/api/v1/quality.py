@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -268,37 +269,40 @@ def _extract_modality_preview(
 
 
 def _extract_pointcloud_preview(task: Task, ann: Optional[Annotation]) -> Optional[Dict[str, Any]]:
-    """点云审核预览：点云、3D 框，以及联合标注的相机图和 2D 框。"""
-    data = task.data if isinstance(task.data, dict) else {}
-    payload = ann.data if ann and isinstance(ann.data, dict) else {}
-    session = payload.get("session") if isinstance(payload.get("session"), dict) else payload
-    boxes = []
-    if isinstance(session, dict):
-        raw = session.get("boxes3d") or session.get("annotations_3d") or []
-        if isinstance(raw, list):
-            boxes = [b for b in raw if isinstance(b, dict)]
-    url = task.data_url or data.get("point_cloud_url") or data.get("url")
-    cameras = data.get("cameras") if isinstance(data.get("cameras"), list) else []
-    manual_boxes: List[Dict[str, Any]] = []
-    session_dict = session if isinstance(session, dict) else {}
-    fusion = session_dict.get("fusion") if isinstance(session_dict.get("fusion"), dict) else {}
-    if isinstance(fusion.get("cameras"), list) and fusion.get("cameras"):
-        cameras = fusion["cameras"]
-    raw_boxes = fusion.get("manualBoxes") or fusion.get("boxes2d") or []
-    if isinstance(raw_boxes, list):
-        manual_boxes = [b for b in raw_boxes if isinstance(b, dict)][:400]
+    """点云审核预览：点云、3D 框，以及联合标注的相机图和 2D 框。
+
+    序列任务预览第一帧有框的画面，并带上帧数。
+    """
+    from app.services.exporters.common import iter_pointcloud_frames
+
+    host = SimpleNamespace(
+        id=getattr(task, "id", None),
+        data=task.data if isinstance(getattr(task, "data", None), dict) else {},
+        data_url=getattr(task, "data_url", None),
+        annotations=[ann] if ann is not None else [],
+        canonical_annotation_id=None,
+    )
+    frames = iter_pointcloud_frames(host)
+    if not frames:
+        return None
+    shown = next((frame for frame in frames if frame["raw_boxes"]), frames[0])
+    fusion = shown["fusion"]
+    boxes = shown["raw_boxes"][:200]
+    cameras = (fusion.get("cameras") or [])[:12]
+    manual_boxes = (fusion.get("manual_boxes") or [])[:400]
+    url = shown.get("data_url")
     if not url and not boxes and not cameras:
         return None
-    point_labels = {}
-    if isinstance(session_dict.get("pointLabels"), dict):
-        point_labels = session_dict["pointLabels"]
+    point_labels = fusion.get("point_labels") or {}
     return {
         "point_cloud_url": url,
-        "boxes3d": boxes[:200],
-        "box_count": len(boxes),
-        "point_label_count": len(point_labels),
-        "cameras": cameras[:12],
+        "boxes3d": boxes,
+        "box_count": len(shown["raw_boxes"]),
+        "point_label_count": len(point_labels) if isinstance(point_labels, dict) else 0,
+        "cameras": cameras,
         "manual_boxes": manual_boxes,
+        "frame_index": shown["index"],
+        "frame_count": len(frames),
     }
 
 

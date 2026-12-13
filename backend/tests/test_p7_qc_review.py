@@ -85,3 +85,41 @@ def test_extract_pointcloud_preview():
     assert preview["point_cloud_url"] == "/cloud.pcd"
     assert preview["box_count"] == 1
     assert preview["boxes3d"][0]["label"] == "car"
+    assert preview["frame_count"] == 1
+
+
+def test_extract_pointcloud_preview_uses_first_labeled_scene_frame():
+    ann = SimpleNamespace(
+        data={
+            "schema": "dasshine.pointcloud_export.v1",
+            "session": {
+                "frameIndex": 1,
+                "boxes3d": [{"id": "b2", "label": "later", "center": {}, "size": {}}],
+                "frames": [
+                    {"index": 0, "boxes3d": []},
+                    {
+                        "index": 1,
+                        "boxes3d": [
+                            {"id": "b2", "label": "later", "trackId": 4, "center": {"x": 2}, "size": {"x": 1, "y": 1, "z": 1}}
+                        ],
+                    },
+                ],
+            },
+        }
+    )
+    task = SimpleNamespace(
+        data_url="/0.bin",
+        data={
+            "frames": [
+                {"index": 0, "filename": "000000.bin", "point_cloud_url": "/0.bin"},
+                {"index": 1, "filename": "000001.bin", "point_cloud_url": "/1.bin"},
+            ]
+        },
+    )
+    preview = _extract_pointcloud_preview(task, ann)
+    assert preview is not None
+    assert preview["frame_count"] == 2
+    assert preview["frame_index"] == 1
+    assert preview["point_cloud_url"] == "/1.bin"
+    assert preview["boxes3d"][0]["label"] == "later"
+    assert preview["boxes3d"][0]["trackId"] == 4

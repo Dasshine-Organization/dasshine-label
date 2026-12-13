@@ -52,6 +52,8 @@ def test_payload_has_work_classification_and_points():
     assert _payload_has_work({"classificationLabels": ["cat"]})
     assert _payload_has_work({"pointLabels": {"0": "road"}})
     assert not _payload_has_work({"frames": {"0": []}})
+    assert _payload_has_work({"frames": [{"boxes3d": [{"id": "b"}]}]})
+    assert not _payload_has_work({"frames": [{"boxes3d": []}]})
 
 
 def test_preview_unwraps_nested_annotation():

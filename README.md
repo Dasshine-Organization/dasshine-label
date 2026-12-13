@@ -28,7 +28,7 @@
 | 模态 | 路径示例 | 说明 |
 |------|----------|------|
 | 图像 2D | `/annotate-image/:taskId` | 框/多边形/画笔像素、草稿、预标注、Automerge 共编 |
-| 点云 3D | `/annotate-3d/:taskId` | 纯点云 3D 框 + 逐点标签。任务带相机图，或在工作台打开「联合 2D」时，可把 3D 框投影到图像并手动画关联框；「仅点云」回到纯点云画面 |
+| 点云 3D | `/annotate-3d/:taskId` | 纯点云 3D 框 + 逐点标签。多帧序列有时间轴，框带 `track_id`，可复制到下一帧。任务带相机图，或在工作台打开「联合 2D」时，可把 3D 框投影到图像并手动画关联框；「仅点云」回到纯点云画面 |
 | 具身 | `/annotate-embodied/:taskId` | 多路视频 / 关节轨迹 / 草稿共编 |
 | OCR | `/annotate-ocr/:taskId` | 文本检测与识别工作台 |
 | 文本 / 语音 / 视频 / 多模态 | `/annotate-text|audio|video|multimodal/:taskId` | 模态工作区草稿与提交 |
@@ -129,7 +129,7 @@ chmod +x deploy.sh
 
 改过 `PUBLIC_URL` 后必须重新 `./deploy.sh up -d`，前端镜像会按该地址重建。前面再套一层 HTTPS 反代时，把 `PUBLIC_URL` 设成 `https://域名`，并让反代带上 `X-Forwarded-Proto`。对象存储用 `STORAGE_BACKEND=s3`。创建管理员后可把 `AUTH_REGISTER_ENABLED=false` 关掉公开注册。
 
-点云与图像联合标注不需要额外服务：没有相机图时是纯点云；任务 `data.cameras` / `data.images` 里有图像时自动进入联合模式，也可以在 3D 工作台手动打开「联合 2D」。ZIP 里主名相同的点云和相机图（可带 KITTI `calib.txt`）会收成一道任务再分发。导出的 KITTI、OpenPCDet 和 CSV 会带上关联的 2D 框、相机和标定。
+点云与图像联合标注不需要额外服务：没有相机图时是纯点云；任务 `data.cameras` / `data.images` 里有图像时自动进入联合模式，也可以在 3D 工作台手动打开「联合 2D」。ZIP 里主名相同的点云和相机图（可带 KITTI `calib.txt`）先配成一帧；同一目录的多帧收成一道序列任务，工作台用时间轴切换，框可以复制到下一帧并保持 `track_id`。导出的 KITTI、OpenPCDet 和 CSV 会带上每一帧的框、关联 2D 框、相机和标定。
 
 ```bash
 ./deploy.sh ps

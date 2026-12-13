@@ -24,7 +24,12 @@ from sqlalchemy.orm import Session
 from app.models.project import Project, ProjectStatus
 from app.models.task import Task, TaskStatus, TaskPriority
 from app.services.file_storage import FileStorageService
-from app.services.fusion_frames import parse_kitti_calib, plan_fusion_zip
+from app.services.fusion_frames import (
+    group_frames_into_scenes,
+    parse_kitti_calib,
+    plan_fusion_zip,
+    plan_lidar_sequence,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -237,7 +242,8 @@ class DatasetImportService:
     ) -> ImportResult:
         """
         导入 ZIP 包（图像 / 音频 / 视频 / 点云）。
-        同一帧的点云和相机图（主名或所在目录相同，可带 calib.txt）合成一道任务，便于分发联合标注。
+        同一帧的点云和相机图（主名或所在目录相同，可带 calib.txt）合成一道任务。
+        同一传感器目录下的多帧收成一道序列任务；只有一帧时仍是单帧任务。
         配不上的包仍按单文件各建一道任务。
         """
         result = ImportResult()
@@ -252,6 +258,8 @@ class DatasetImportService:
             with zipfile.ZipFile(BytesIO(zip_bytes)) as zf:
                 names = [n for n in zf.namelist() if not n.endswith("/")]
                 fusion_plan = plan_fusion_zip(names)
+                if fusion_plan is None:
+                    fusion_plan = plan_lidar_sequence(names)
                 if fusion_plan is not None:
                     return self._import_fusion_frames(
                         project, zf, fusion_plan, priority, golden_ratio, result
@@ -310,6 +318,128 @@ class DatasetImportService:
         self.db.commit()
         return result
 
+    def _materialize_frame(
+        self,
+        project: Project,
+        zf: zipfile.ZipFile,
+        frame: dict,
+        result: ImportResult,
+    ) -> Optional[dict]:
+        """保存一帧点云和相机图。失败时返回 None。"""
+        cloud_name = frame["cloud"]
+        try:
+            cloud_bytes = zf.read(cloud_name)
+            rel, public_url = self.storage.save_bytes(
+                project.id, os.path.basename(cloud_name), cloud_bytes, subdir="zip"
+            )
+            calib = None
+            if frame.get("calib"):
+                try:
+                    calib = parse_kitti_calib(zf.read(frame["calib"]).decode("utf-8", errors="ignore"))
+                except Exception as exc:
+                    result.errors.append(f"{frame['calib']}: {exc}")
+            cameras = []
+            for cam_i, image_name in enumerate(frame["images"]):
+                content = zf.read(image_name)
+                _, image_url = self.storage.save_bytes(
+                    project.id, os.path.basename(image_name), content, subdir="zip"
+                )
+                parent = os.path.basename(os.path.dirname(image_name.replace("\\", "/")))
+                stem = os.path.splitext(os.path.basename(image_name))[0]
+                if parent and parent.lower() not in {"", ".", stem.lower()} and (
+                    parent.lower().startswith("image") or parent.lower().startswith("cam")
+                ):
+                    cam_id = parent.lower()
+                elif "_" in stem and stem.split("_", 1)[0] == frame["key"]:
+                    cam_id = stem.split("_", 1)[1].lower()
+                else:
+                    cam_id = f"cam_{cam_i}"
+                camera = {
+                    "id": cam_id,
+                    "name": parent or cam_id,
+                    "image_url": image_url,
+                }
+                if calib and calib.get("intrinsics"):
+                    camera["intrinsics"] = calib["intrinsics"]
+                if calib and calib.get("lidar_to_camera"):
+                    camera["lidar_to_camera"] = calib["lidar_to_camera"]
+                cameras.append(camera)
+            saved = {
+                "key": frame["key"],
+                "filename": os.path.basename(cloud_name),
+                "storage_path": rel,
+                "point_cloud_url": public_url,
+                "original_name": cloud_name,
+            }
+            if cameras:
+                saved["cameras"] = cameras
+            return saved
+        except Exception as exc:
+            result.errors.append(f"{cloud_name}: {exc}")
+            return None
+
+    def _add_pointcloud_task(
+        self,
+        project: Project,
+        saved_frames: list,
+        priority: int,
+        is_golden: bool,
+    ) -> None:
+        first = saved_frames[0]
+        cameras = first.get("cameras") or []
+        if len(saved_frames) == 1:
+            data = {
+                "filename": first["filename"],
+                "storage_path": first["storage_path"],
+            }
+            if cameras:
+                data["cameras"] = cameras
+            metadata = {
+                "source": "zip_fusion_import" if cameras else "zip_import",
+                "original_name": first["original_name"],
+                "frame_key": first["key"],
+                "camera_count": len(cameras),
+            }
+        else:
+            frames = []
+            for index, saved in enumerate(saved_frames):
+                item = {
+                    "index": index,
+                    "key": saved["key"],
+                    "filename": saved["filename"],
+                    "storage_path": saved["storage_path"],
+                    "point_cloud_url": saved["point_cloud_url"],
+                }
+                if saved.get("cameras"):
+                    item["cameras"] = saved["cameras"]
+                frames.append(item)
+            data = {
+                "filename": first["filename"],
+                "storage_path": first["storage_path"],
+                "scene": True,
+                "frame_count": len(frames),
+                "frames": frames,
+            }
+            if cameras:
+                data["cameras"] = cameras
+            metadata = {
+                "source": "zip_scene_import",
+                "original_name": first["original_name"],
+                "frame_key": first["key"],
+                "frame_count": len(frames),
+                "camera_count": len(cameras),
+            }
+        task = Task(
+            project_id=project.id,
+            data=data,
+            data_url=first["point_cloud_url"],
+            task_metadata=metadata,
+            priority=priority,
+            is_golden=is_golden,
+            status=TaskStatus.PENDING,
+        )
+        self.db.add(task)
+
     def _import_fusion_frames(
         self,
         project: Project,
@@ -319,7 +449,7 @@ class DatasetImportService:
         golden_ratio: float,
         result: ImportResult,
     ) -> ImportResult:
-        """一帧点云 + 配对相机图 + 可选 calib 建成一道待领取任务。"""
+        """单帧仍是一道任务；同一目录的多帧收成一道序列任务。"""
         import random
 
         used_images = {img for frame in frames for img in frame["images"]}
@@ -333,73 +463,21 @@ class DatasetImportService:
                 result.skipped += 1
                 result.errors.append(f"{name}: 没有同名点云，未单独建题")
 
-        result.total = len(frames) + result.skipped
-        n_golden = max(1, int(len(frames) * golden_ratio)) if frames else 0
-        golden_idx = set(random.sample(range(len(frames)), min(n_golden, len(frames)))) if frames else set()
+        scenes = group_frames_into_scenes(frames)
+        result.total = len(scenes) + result.skipped
+        n_golden = max(1, int(len(scenes) * golden_ratio)) if scenes else 0
+        golden_idx = set(random.sample(range(len(scenes)), min(n_golden, len(scenes)))) if scenes else set()
 
-        for i, frame in enumerate(frames):
-            cloud_name = frame["cloud"]
-            try:
-                cloud_bytes = zf.read(cloud_name)
-                rel, public_url = self.storage.save_bytes(
-                    project.id, os.path.basename(cloud_name), cloud_bytes, subdir="zip"
-                )
-                calib = None
-                if frame.get("calib"):
-                    try:
-                        calib = parse_kitti_calib(zf.read(frame["calib"]).decode("utf-8", errors="ignore"))
-                    except Exception as exc:
-                        result.errors.append(f"{frame['calib']}: {exc}")
-                cameras = []
-                for cam_i, image_name in enumerate(frame["images"]):
-                    content = zf.read(image_name)
-                    _, image_url = self.storage.save_bytes(
-                        project.id, os.path.basename(image_name), content, subdir="zip"
-                    )
-                    parent = os.path.basename(os.path.dirname(image_name.replace("\\", "/")))
-                    stem = os.path.splitext(os.path.basename(image_name))[0]
-                    if parent and parent.lower() not in {"", ".", stem.lower()} and (
-                        parent.lower().startswith("image") or parent.lower().startswith("cam")
-                    ):
-                        cam_id = parent.lower()
-                    elif "_" in stem and stem.split("_", 1)[0] == frame["key"]:
-                        cam_id = stem.split("_", 1)[1].lower()
-                    else:
-                        cam_id = f"cam_{cam_i}"
-                    camera = {
-                        "id": cam_id,
-                        "name": parent or cam_id,
-                        "image_url": image_url,
-                    }
-                    if calib and calib.get("intrinsics"):
-                        camera["intrinsics"] = calib["intrinsics"]
-                    if calib and calib.get("lidar_to_camera"):
-                        camera["lidar_to_camera"] = calib["lidar_to_camera"]
-                    cameras.append(camera)
-                data = {
-                    "filename": os.path.basename(cloud_name),
-                    "storage_path": rel,
-                }
-                if cameras:
-                    data["cameras"] = cameras
-                task = Task(
-                    project_id=project.id,
-                    data=data,
-                    data_url=public_url,
-                    task_metadata={
-                        "source": "zip_fusion_import" if cameras else "zip_import",
-                        "original_name": cloud_name,
-                        "frame_key": frame["key"],
-                        "camera_count": len(cameras),
-                    },
-                    priority=priority,
-                    is_golden=(i in golden_idx),
-                    status=TaskStatus.PENDING,
-                )
-                self.db.add(task)
-                result.success += 1
-            except Exception as exc:
-                result.errors.append(f"{cloud_name}: {exc}")
+        for i, scene in enumerate(scenes):
+            saved_frames = []
+            for frame in scene:
+                saved = self._materialize_frame(project, zf, frame, result)
+                if saved:
+                    saved_frames.append(saved)
+            if not saved_frames:
+                continue
+            self._add_pointcloud_task(project, saved_frames, priority, i in golden_idx)
+            result.success += 1
 
         project.total_items = (project.total_items or 0) + result.success
         self.db.commit()

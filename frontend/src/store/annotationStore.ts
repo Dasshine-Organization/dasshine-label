@@ -34,6 +34,8 @@ export interface Box3D {
   locked: boolean
   score?: number
   isAI?: boolean
+  /** 跨帧同一目标。复制到下一帧时保持不变 */
+  trackId?: number
   attributes?: Record<string, string | number | boolean>
 }
 

@@ -19,6 +19,7 @@ import { useYjsCollab } from '../hooks/useYjsCollab'
 import { getAnnotateBackHref, isDemoTaskId } from '../utils/annotationRoutes'
 import { useProjectAnnotationQueue } from '../hooks/useProjectAnnotationQueue'
 import { emitProjectTaskStatus } from '../utils/projectTaskStatus'
+import { assignTrackId, parseSceneFrames } from '../utils/pointCloudScene'
 import {
   applyPointCloudSessionToStore,
   countPointCloudLabeled,
@@ -30,8 +31,9 @@ import {
 } from '../utils/pointCloudAnnotationSession'
 import { acknowledgeManualDraftSave } from '../utils/draftSaveNotify'
 import { useFusionStore } from '../store/fusionAnnotationStore'
-import { parseTaskCameras } from '../utils/fusionCameras'
+import { usePointCloudSceneStore } from '../store/pointCloudSceneStore'
 import FusionCameraPanel from '../components/annotation/3d/FusionCameraPanel'
+import PointCloudTimeline from '../components/annotation/3d/PointCloudTimeline'
 
 const TASK_STATUS_LABEL: Record<string, string> = {
   pending: '待领取',
@@ -52,10 +54,12 @@ export default function PointCloudAnnotation() {
   const [aiLoading, setAiLoading] = useState(false)
   const [hydrated, setHydrated] = useState(false)
   const [lastSavedAt, setLastSavedAt] = useState<string | null>(null)
-  const [pointCloudUrl, setPointCloudUrl] = useState<string | undefined>(undefined)
   const { boxes3d, labelClasses, pointLabels } = useAnnotationStore()
   const fusionEnabled = useFusionStore((s) => s.enabled)
   const fusionRev = useFusionStore((s) => s.revision)
+  const frameIndex = usePointCloudSceneStore((s) => s.frameIndex)
+  const sceneSources = usePointCloudSceneStore((s) => s.sources)
+  const pointCloudUrl = sceneSources[frameIndex]?.pointCloudUrl
 
   const numericTaskId = Number(taskId)
   const useBackendTask =
@@ -68,31 +72,29 @@ export default function PointCloudAnnotation() {
     taskId,
     useBackendTask,
     useCallback((draft: Record<string, unknown>) => {
-      const boxes = draft.boxes3d
-      if (Array.isArray(boxes)) {
-        useAnnotationStore.setState({ boxes3d: boxes as Box3D[] })
-      }
-      if (draft.pointLabels && typeof draft.pointLabels === 'object') {
-        useAnnotationStore.setState({
-          pointLabels: draft.pointLabels as Record<string, string>,
-        })
-      }
-      if (draft.fusion && typeof draft.fusion === 'object') {
+      const scene = usePointCloudSceneStore.getState()
+      const remoteIndex = typeof draft.frameIndex === 'number' ? draft.frameIndex : scene.frameIndex
+      scene.applyRemote(draft)
+      if (remoteIndex === usePointCloudSceneStore.getState().frameIndex && draft.fusion && typeof draft.fusion === 'object') {
         useFusionStore.getState().hydrate(draft.fusion as { enabled?: boolean })
       }
     }, []),
   )
 
   useEffect(() => {
-    if (!useBackendTask || !connected) return
+    if (!useBackendTask || !connected || !hydrated) return
+    usePointCloudSceneStore.getState().commitCurrent()
+    const scene = usePointCloudSceneStore.getState()
     const fusion = useFusionStore.getState().exportSlice()
     pushDraft({
       boxes3d,
       labelClasses,
       pointLabels,
+      frameIndex: scene.frameIndex,
+      frames: JSON.parse(JSON.stringify(scene.labels)),
       ...(fusion ? { fusion } : {}),
     })
-  }, [boxes3d, labelClasses, pointLabels, fusionRev, useBackendTask, connected, pushDraft])
+  }, [boxes3d, labelClasses, pointLabels, fusionRev, frameIndex, hydrated, useBackendTask, connected, pushDraft])
 
   const workStartRef = useRef(Date.now())
   const syncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -129,8 +131,7 @@ export default function PointCloudAnnotation() {
 
   const persistNow = useCallback(
     (showSavedToast = false) => {
-      const { boxes3d: b3, labelClasses: lc } = useAnnotationStore.getState()
-      const savedAt = persistPointCloudSession(taskId, b3, lc)
+      const savedAt = persistPointCloudSession(taskId)
       setLastSavedAt(savedAt)
       if (showSavedToast) acknowledgeManualDraftSave()
       if (useBackendTask) {
@@ -150,9 +151,16 @@ export default function PointCloudAnnotation() {
       return
     }
     const payload = exportPointCloudSessionPayload(taskId)
+    const frameHasWork = (payload?.frames ?? []).some(
+      (frame) =>
+        frame.boxes3d.length > 0 ||
+        Object.keys(frame.pointLabels || {}).length > 0 ||
+        (frame.fusion?.manualBoxes?.length ?? 0) > 0,
+    )
     if (
       !payload ||
-      (payload.boxes3d.length === 0 &&
+      (!frameHasWork &&
+        payload.boxes3d.length === 0 &&
         Object.keys(payload.pointLabels || {}).length === 0 &&
         !(payload.fusion?.manualBoxes?.length))
     ) {
@@ -187,7 +195,7 @@ export default function PointCloudAnnotation() {
     let cancelled = false
     workStartRef.current = Date.now()
     setHydrated(false)
-    setPointCloudUrl(undefined)
+    usePointCloudSceneStore.getState().reset()
     useAnnotationStore.getState().setMode('3d')
     useAnnotationStore.getState().setCurrentTask(taskId, 0)
     useFusionStore.getState().reset()
@@ -208,16 +216,14 @@ export default function PointCloudAnnotation() {
       try {
         const local = readPointCloudSession(taskId)
         let merged = local
-        let taskCameras: ReturnType<typeof parseTaskCameras> = null
+        let sources = parseSceneFrames(null)
 
         if (useBackendTask) {
           try {
             const { data: task } = await taskApi.getById(numericTaskId)
-            if (!cancelled && task?.data_url) {
-              setPointCloudUrl(String(task.data_url))
-            }
-            taskCameras = parseTaskCameras(task)
-            if (!cancelled && typeof task?.ann_type === 'string') {
+            if (cancelled) return
+            sources = parseSceneFrames(task)
+            if (typeof task?.ann_type === 'string') {
               if (task.ann_type === 'lidar_seg') {
                 useAnnotationStore.getState().setTool3d('point')
               } else {
@@ -238,16 +244,15 @@ export default function PointCloudAnnotation() {
           } catch {
             /* 使用本地会话 */
           }
-        } else {
-          setPointCloudUrl(undefined)
         }
 
         if (cancelled) return
         if (merged) {
-          applyPointCloudSessionToStore(merged)
+          applyPointCloudSessionToStore(merged, sources)
           setLastSavedAt(merged.savedAt)
+        } else {
+          usePointCloudSceneStore.getState().setSources(sources)
         }
-        if (taskCameras) useFusionStore.getState().applyTaskCameras(taskCameras)
       } finally {
         if (!cancelled) setHydrated(true)
       }
@@ -272,7 +277,39 @@ export default function PointCloudAnnotation() {
 
   useAnnotationHotkeys({ onSave: () => persistNow(true) })
 
-  const labeledFrames = useMemo(() => countPointCloudLabeled(boxes3d), [boxes3d])
+  const copyToNextFrame = useCallback(() => {
+    const selected = useAnnotationStore.getState().selectedIds3d
+    const result = usePointCloudSceneStore.getState().copyToNext(selected)
+    if (result.reason === 'last') message.info('已经是最后一帧')
+    else if (result.copied === 0) message.info('当前帧没有可复制的 3D 框')
+    else message.success(`已把 ${result.copied} 个目标复制到下一帧`)
+  }, [])
+
+  useEffect(() => {
+    function onKey(event: KeyboardEvent) {
+      const tag = (event.target as HTMLElement).tagName
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return
+      if (event.ctrlKey || event.metaKey || event.altKey) return
+      if (usePointCloudSceneStore.getState().sources.length < 2) return
+      if (event.key === 'ArrowRight' && event.shiftKey) {
+        event.preventDefault()
+        copyToNextFrame()
+        return
+      }
+      if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+        event.preventDefault()
+        const scene = usePointCloudSceneStore.getState()
+        scene.goTo(scene.frameIndex + (event.key === 'ArrowRight' ? 1 : -1))
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [copyToNextFrame])
+
+  const labeledFrames = useMemo(
+    () => countPointCloudLabeled(boxes3d),
+    [boxes3d, pointLabels, frameIndex, sceneSources.length],
+  )
 
   function loadAI3D() {
     setAiLoading(true)
@@ -315,7 +352,15 @@ export default function PointCloudAnnotation() {
           isAI: true,
         },
       ]
-      useAnnotationStore.setState({ boxes3d: boxes })
+      const scene = usePointCloudSceneStore.getState()
+      const frameBoxes = scene.labels.map((frame) => frame.boxes3d)
+      let stamped: Box3D[] = []
+      const withTracks = boxes.map((box) => {
+        const next = assignTrackId(box, frameBoxes, stamped)
+        stamped = [...stamped, next]
+        return next
+      })
+      useAnnotationStore.setState({ boxes3d: withTracks })
       useAnnotationStore.getState().markDirty()
       setAiLoading(false)
       message.success({ content: `AI 3D 预标注完成，生成 ${boxes.length} 个包围盒`, duration: 3 })
@@ -335,10 +380,16 @@ export default function PointCloudAnnotation() {
     <div className="flex flex-col h-screen bg-[#0a0a0f] text-white overflow-hidden select-none">
       <CollabPresenceBar peers={peers} connected={connected} />
       <AnnotationTopBar
-        taskName={`Task #${taskId} — 自动驾驶点云标注（路口场景）`}
-        totalImages={1}
-        currentImage={1}
+        taskName={
+          sceneSources.length > 1
+            ? `Task #${taskId} — ${sceneSources[frameIndex]?.name ?? '点云序列'}`
+            : `Task #${taskId} — 自动驾驶点云标注（路口场景）`
+        }
+        totalImages={Math.max(1, sceneSources.length)}
+        currentImage={frameIndex + 1}
         labeledFrames={labeledFrames}
+        onPrev={() => usePointCloudSceneStore.getState().goTo(frameIndex - 1)}
+        onNext={() => usePointCloudSceneStore.getState().goTo(frameIndex + 1)}
         onExport={() => setShowExport(v => !v)}
         saveHint={
           lastSavedAt ? `已保存 ${new Date(lastSavedAt).toLocaleTimeString()}` : undefined
@@ -423,6 +474,7 @@ export default function PointCloudAnnotation() {
             </div>
           )}
         </div>
+        <PointCloudTimeline onCopy={copyToNextFrame} />
         {fusionEnabled && <FusionCameraPanel />}
         </div>
         <RightPanel taskId={taskId} />

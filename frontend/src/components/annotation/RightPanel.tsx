@@ -279,6 +279,9 @@ function AnnotationList3D() {
             style={{ boxShadow: isSelected ? `0 0 0 1px ${box.color}40` : undefined }}
           >
             <span className="w-2 h-2 rounded-sm flex-shrink-0" style={{ background: box.color }} />
+            {typeof box.trackId === 'number' && (
+              <span className="text-[10px] font-mono text-[#00d4ff]/70">#{box.trackId}</span>
+            )}
             <span className="text-xs text-white/70 flex-1 truncate">{box.label}</span>
             <span className="text-[10px] text-white/30">
               {box.size.x.toFixed(1)}×{box.size.y.toFixed(1)}×{box.size.z.toFixed(1)}
@@ -343,6 +346,9 @@ function PropertiesPanel() {
     return (
       <div className="mt-4 border-t border-[#1e1e2e] pt-4 space-y-2">
         <div className="text-[10px] text-white/30 uppercase tracking-widest mb-2">3D 框属性</div>
+        {typeof box.trackId === 'number' && (
+          <p className="text-[10px] text-[#00d4ff]/70 font-mono">轨迹 #{box.trackId}</p>
+        )}
         <p className="text-[10px] text-white/25 mb-1">视口可拖拽彩色手柄调尺寸，或在此精确输入</p>
         <Box3DPropertyEditor box={box} updateBox3d={updateBox3d} />
       </div>

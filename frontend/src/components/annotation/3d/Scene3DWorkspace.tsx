@@ -2,6 +2,8 @@ import { useRef, useEffect, useState, useCallback } from 'react'
 import * as THREE from 'three'
 import { v4 as uuid } from 'uuid'
 import useAnnotationStore, { Box3D } from '../../../store/annotationStore'
+import { usePointCloudSceneStore } from '../../../store/pointCloudSceneStore'
+import { assignTrackId } from '../../../utils/pointCloudScene'
 import type { View3DType } from '../../../types/annotation3d'
 import {
   applyAnnotationColors,
@@ -681,7 +683,12 @@ export default function Scene3DWorkspace({
           const state = useAnnotationStore.getState()
           const color = state.labelClasses.find((l) => l.name === state.activeLabel)?.color ?? '#00d4ff'
           const box = boxFromGroundDrag(start, pt, bounds, state.activeLabel, color, uuid())
-          store.addBox3d(box)
+          const scene = usePointCloudSceneStore.getState()
+          store.addBox3d(assignTrackId(
+            box,
+            scene.labels.map((frame) => frame.boxes3d),
+            state.boxes3d,
+          ))
         }
       }
       isDrawing3DRef.current = false

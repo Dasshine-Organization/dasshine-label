@@ -8,7 +8,12 @@ import zipfile
 from types import SimpleNamespace
 
 from app.services.exporters import build_export
-from app.services.fusion_frames import parse_kitti_calib, plan_fusion_zip
+from app.services.fusion_frames import (
+    group_frames_into_scenes,
+    parse_kitti_calib,
+    plan_fusion_zip,
+    plan_lidar_sequence,
+)
 
 
 def test_plan_kitti_style_zip():
@@ -37,6 +42,34 @@ def test_plan_folder_frame_and_lidar_only():
     assert frames[0]["key"] == "lidar"
     assert len(frames[0]["images"]) == 2
     assert plan_fusion_zip(["only/scan.pcd", "notes.txt"]) is None
+
+
+def test_group_sequence_separates_scene_folders():
+    frames = plan_fusion_zip(
+        [
+            "seq/velodyne/000010.bin",
+            "seq/velodyne/000002.bin",
+            "seq/image_2/000010.png",
+            "seq/image_2/000002.png",
+            "other/velodyne/000000.bin",
+            "other/image_2/000000.png",
+        ]
+    )
+    assert frames is not None
+    scenes = group_frames_into_scenes(frames)
+    assert len(scenes) == 2
+    by_len = {len(scene): scene for scene in scenes}
+    assert [frame["key"] for frame in by_len[2]] == ["000002", "000010"]
+    assert by_len[1][0]["key"] == "000000"
+
+
+def test_plan_lidar_sequence_without_images():
+    frames = plan_lidar_sequence(["velodyne/000001.bin", "velodyne/000000.bin"])
+    assert frames is not None
+    scenes = group_frames_into_scenes(frames)
+    assert [frame["key"] for frame in scenes[0]] == ["000000", "000001"]
+    assert plan_lidar_sequence(["only.bin"]) is None
+    assert plan_lidar_sequence(["a.bin", "pic.png"]) is None
 
 
 def test_parse_kitti_calib():
@@ -107,3 +140,57 @@ def test_kitti_export_includes_linked_box_and_calib():
     csv_text = build_export("pointcloud_3d", "csv", [task], "pc", []).content.decode("utf-8")
     assert "bbox_left" in csv_text
     assert "10" in csv_text
+    assert "track_id" in csv_text
+
+
+def test_scene_export_splits_frames_and_writes_tracklets():
+    box = {
+        "id": "b1",
+        "label": "Car",
+        "trackId": 3,
+        "center": {"x": 1, "y": 2, "z": 3},
+        "size": {"x": 4, "y": 1.5, "z": 2},
+        "rotation": {"z": 0.2},
+    }
+    moved = {**box, "center": {"x": 5, "y": 2, "z": 3}}
+    payload = {
+        "schema": "dasshine.pointcloud_export.v1",
+        "session": {
+            "frameIndex": 1,
+            "boxes3d": [moved],
+            "frames": [
+                {"index": 0, "boxes3d": [box]},
+                {"index": 1, "boxes3d": [moved]},
+            ],
+        },
+    }
+    task = SimpleNamespace(
+        id=9,
+        data={
+            "filename": "000000.bin",
+            "frames": [
+                {"index": 0, "filename": "000000.bin", "point_cloud_url": "http://files/000000.bin"},
+                {"index": 1, "filename": "000001.bin", "point_cloud_url": "http://files/000001.bin"},
+            ],
+        },
+        data_url="http://files/000000.bin",
+        annotations=[_ann(payload)],
+        status=SimpleNamespace(value="approved"),
+        is_golden=False,
+        task_metadata={},
+    )
+    kitti = build_export("pointcloud_3d", "kitti", [task], "pc", [])
+    with zipfile.ZipFile(io.BytesIO(kitti.content)) as zf:
+        assert "label_2/000000.txt" in zf.namelist()
+        assert "label_2/000001.txt" in zf.namelist()
+        assert zf.read("label_2/000000.txt").decode("utf-8").startswith("Car ")
+        track = zf.read("tracklets/000000.txt").decode("utf-8")
+        assert track.startswith("0 3 Car ")
+        assert "\n1 3 Car " in track
+    op = json.loads(build_export("pointcloud_3d", "openpcdet", [task], "pc", []).content.decode("utf-8"))
+    assert len(op["infos"]) == 2
+    assert op["infos"][0]["annos"]["track_id"] == [3]
+    assert op["infos"][1]["frame_index"] == 1
+    csv_text = build_export("pointcloud_3d", "csv", [task], "pc", []).content.decode("utf-8")
+    assert "000000.bin" in csv_text
+    assert "000001.bin" in csv_text

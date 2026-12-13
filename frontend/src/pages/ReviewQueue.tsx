@@ -80,6 +80,8 @@ type ReviewDetail = {
     point_label_count?: number
     cameras?: Array<Record<string, unknown>>
     manual_boxes?: Array<Record<string, unknown>>
+    frame_index?: number
+    frame_count?: number
   } | null
   annotation_id?: string
   canonical_annotation_id?: string | null
@@ -544,6 +546,11 @@ export default function ReviewQueue() {
                   </div>
                 ) : view.pointcloud_preview ? (
                   <div className="w-full h-full min-h-[320px] flex flex-col">
+                    {(view.pointcloud_preview.frame_count ?? 0) > 1 && (
+                      <div className="px-3 py-1.5 text-[11px] text-white/50 border-b border-white/10">
+                        场景 {view.pointcloud_preview.frame_count} 帧 · 预览第 {(view.pointcloud_preview.frame_index ?? 0) + 1} 帧
+                      </div>
+                    )}
                     <div className="flex-1 min-h-[240px]">
                       <Scene3DWorkspace
                         taskId={String(view.id)}
