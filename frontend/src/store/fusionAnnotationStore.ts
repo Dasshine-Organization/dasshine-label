@@ -9,6 +9,7 @@ import {
   mergeFusionCameras,
 } from '../utils/fusionCameras'
 import type { FusionBox2D, FusionCamera } from '../utils/fusionProjection'
+import { registerHistoryExtra } from '../utils/historyExtra'
 
 export interface FusionSessionSlice {
   /** false = 这份草稿按纯点云打开；缺省且没有框时也不进入联合模式 */
@@ -36,6 +37,7 @@ interface FusionState {
   setShowProjection: (show: boolean) => void
   setActiveCameraId: (id: string) => void
   addManualBox: (box: FusionBox2D) => void
+  updateManualBox: (id: string, patch: Partial<Pick<FusionBox2D, 'x' | 'y' | 'w' | 'h'>>) => void
   removeManualBox: (id: string) => void
   removeManualBoxesFor3d: (box3dIds: string[]) => void
   setCameraImage: (cameraId: string, imageUrl: string, width: number, height: number) => void
@@ -101,6 +103,14 @@ export const useFusionStore = create<FusionState>((set, get) => ({
 
   addManualBox: (box) => {
     set((s) => ({ manualBoxes: [...s.manualBoxes, box], revision: s.revision + 1 }))
+    touch()
+  },
+
+  updateManualBox: (id, patch) => {
+    set((s) => ({
+      manualBoxes: s.manualBoxes.map((box) => (box.id === id ? { ...box, ...patch } : box)),
+      revision: s.revision + 1,
+    }))
     touch()
   },
 
@@ -200,3 +210,15 @@ export const useFusionStore = create<FusionState>((set, get) => ({
     return slice
   },
 }))
+
+registerHistoryExtra({
+  capture: () => JSON.parse(JSON.stringify(useFusionStore.getState().manualBoxes)) as FusionBox2D[],
+  restore: (value) => {
+    if (!Array.isArray(value)) return
+    useFusionStore.setState((s) => ({
+      manualBoxes: value as FusionBox2D[],
+      revision: s.revision + 1,
+    }))
+    touch()
+  },
+})

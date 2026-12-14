@@ -4,6 +4,7 @@ import { v4 as uuid } from 'uuid'
 import useAnnotationStore, { Box3D } from '../../../store/annotationStore'
 import { usePointCloudSceneStore } from '../../../store/pointCloudSceneStore'
 import { assignTrackId } from '../../../utils/pointCloudScene'
+import { setLoadedPointCloud } from '../../../utils/loadedPointCloud'
 import type { View3DType } from '../../../types/annotation3d'
 import {
   applyAnnotationColors,
@@ -15,6 +16,7 @@ import {
   boxFromGroundDrag,
   drawGroundY,
   handleWorldPosition,
+  nudgeBoxByKey,
   parseHandleId,
   rayPlaneIntersect,
 } from '../../../utils/box3dEdit'
@@ -34,10 +36,10 @@ import { loadPointCloudAsset } from '../../../utils/pointCloudLoader'
 import { getTaskPointCloudUrl } from '../../../utils/annotationRoutes'
 import {
   createDefaultOrbit,
-  getDefaultOrbitRadius,
   updatePerspectiveFromOrbit,
   setViewPreset,
   fitOrthographicCamera,
+  fitBoxOrthographicCamera,
   panOrbitTarget,
   zoomOrbit,
   rotateOrbit,
@@ -61,9 +63,9 @@ interface OrthoViewportSlot {
 }
 
 const SIDE_VIEWPORTS: OrthoViewportSlot[] = [
-  { id: 'top', label: '俯视图', kind: 'top' },
-  { id: 'front', label: '正视图', kind: 'front' },
-  { id: 'side', label: '侧视图', kind: 'side' },
+  { id: 'top', label: '俯视', kind: 'top' },
+  { id: 'side', label: '侧视', kind: 'side' },
+  { id: 'front', label: '正视', kind: 'front' },
 ]
 
 interface Scene3DWorkspaceProps {
@@ -120,6 +122,32 @@ export default function Scene3DWorkspace({
 
   const bounds = cloud?.bounds ?? null
   const baseColorsRef = useRef<Float32Array | null>(null)
+  const frameOrthosRef = useRef<() => void>(() => {})
+  const focusedBox = !readOnly && selectedIds3d.length === 1
+    ? boxes3d.find((box) => box.id === selectedIds3d[0] && box.visible) ?? null
+    : null
+
+  frameOrthosRef.current = () => {
+    if (!bounds || !orbitRef.current) return
+    ORTHO_VIEWS.forEach((kind) => {
+      const cam = orthoCamerasRef.current[kind]
+      const el = orthoRefs.current[kind]
+      if (!cam || !el || el.clientWidth < 2 || el.clientHeight < 2) return
+      const aspect = el.clientWidth / el.clientHeight
+      if (focusedBox) {
+        fitBoxOrthographicCamera(cam, kind === 'front' ? 'rear' : kind, focusedBox, aspect)
+      } else {
+        fitOrthographicCamera(
+          cam,
+          kind,
+          bounds,
+          aspect,
+          orbitRef.current ?? undefined,
+          defaultOrbitRRef.current,
+        )
+      }
+    })
+  }
 
   const interactionRef = useRef({
     isDragging: false,
@@ -129,19 +157,10 @@ export default function Scene3DWorkspace({
 
   const syncAllCameras = useCallback(() => {
     if (!bounds || !orbitRef.current) return
-    const orbit = orbitRef.current
-    const refR = defaultOrbitRRef.current || getDefaultOrbitRadius(bounds)
-
     if (mainCameraRef.current) {
-      updatePerspectiveFromOrbit(mainCameraRef.current, orbit)
+      updatePerspectiveFromOrbit(mainCameraRef.current, orbitRef.current)
     }
-    ORTHO_VIEWS.forEach((kind) => {
-      const cam = orthoCamerasRef.current[kind]
-      const el = orthoRefs.current[kind]
-      if (cam && el) {
-        fitOrthographicCamera(cam, kind, bounds, el.clientWidth / el.clientHeight, orbit, refR)
-      }
-    })
+    frameOrthosRef.current()
   }, [bounds])
 
   // ── load point cloud ──
@@ -185,8 +204,15 @@ export default function Scene3DWorkspace({
     }
 
     load()
-    return () => { cancelled = true }
+    return () => {
+      cancelled = true
+      setLoadedPointCloud(null)
+    }
   }, [taskId, pointCloudUrl])
+
+  useEffect(() => {
+    setLoadedPointCloud(cloud?.positions ?? null)
+  }, [cloud])
 
   // ── build shared scene ──
   useEffect(() => {
@@ -280,10 +306,9 @@ export default function Scene3DWorkspace({
       orthoRenderersRef.current[kind] = renderer
 
       const cam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 2000)
-      const orbit = orbitRef.current!
-      fitOrthographicCamera(cam, kind, b, ow / oh, orbit, defaultOrbitRRef.current)
       orthoCamerasRef.current[kind] = cam
     })
+    frameOrthosRef.current()
 
     const renderAll = () => {
       rafRef.current = requestAnimationFrame(renderAll)
@@ -316,11 +341,9 @@ export default function Scene3DWorkspace({
         const oh = el.clientHeight
         const r = orthoRenderersRef.current[kind]
         const c = orthoCamerasRef.current[kind]
-        if (r && c && orbitRef.current) {
+        if (r && c) {
           r.setSize(ow, oh)
-          fitOrthographicCamera(
-            c, kind, b, ow / oh, orbitRef.current, defaultOrbitRRef.current,
-          )
+          frameOrthosRef.current()
         }
       })
       ro.observe(el)
@@ -344,6 +367,30 @@ export default function Scene3DWorkspace({
       orthoCamerasRef.current = {}
     }
   }, [cloud])
+
+  useEffect(() => {
+    frameOrthosRef.current()
+  }, [focusedBox, bounds, cloud])
+
+  useEffect(() => {
+    if (readOnly) return
+    function onKey(event: KeyboardEvent) {
+      const tag = (event.target as HTMLElement).tagName
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return
+      if (event.ctrlKey || event.metaKey || event.altKey) return
+      const state = useAnnotationStore.getState()
+      if (state.selectedIds3d.length !== 1) return
+      const box = state.boxes3d.find((item) => item.id === state.selectedIds3d[0])
+      if (!box || box.locked) return
+      const patch = nudgeBoxByKey(box, event.key)
+      if (!patch) return
+      event.preventDefault()
+      if (!event.repeat) state.pushHistory()
+      state.updateBox3d(box.id, patch)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [readOnly])
 
   // ── recolor points by annotations ──
   useEffect(() => {
@@ -408,6 +455,16 @@ export default function Scene3DWorkspace({
           }),
         )
         group.add(fill)
+        const headingGeom = new THREE.BufferGeometry().setFromPoints([
+          new THREE.Vector3(0, 0, 0.5),
+          new THREE.Vector3(0, 0, 0.92),
+        ])
+        const heading = new THREE.Line(
+          headingGeom,
+          new THREE.LineBasicMaterial({ color: 0xffd166 }),
+        )
+        heading.raycast = () => {}
+        group.add(heading)
         group.position.set(box.center.x, box.center.y, box.center.z)
         group.scale.set(box.size.x, box.size.y, box.size.z)
         group.rotation.set(box.rotation.x, box.rotation.y, box.rotation.z)
@@ -766,7 +823,11 @@ export default function Scene3DWorkspace({
         <div className="absolute bottom-3 left-3 text-[10px] text-white/25 space-y-0.5 pointer-events-none">
           <div>选择工具：点击选中框 · 拖拽彩色手柄调尺寸 · 拖拽框体移动</div>
           <div>左键拖拽空白：旋转 · 滚轮：缩放 · Pan / Alt+拖拽：平移</div>
-          <div>框内点云按标签颜色高亮，框外压暗</div>
+          {focusedBox ? (
+            <div>Z/X 旋转 · WASD 按侧视平移 · Q/E 按后视左右 · C 翻转朝向</div>
+          ) : (
+            <div>框内点云按标签颜色高亮，框外压暗</div>
+          )}
         </div>
         )}
         {readOnly && (
@@ -798,7 +859,7 @@ export default function Scene3DWorkspace({
               className="absolute inset-0"
             />
             <div className="absolute top-1.5 left-2 text-[10px] font-medium text-[#00d4ff]/70 bg-black/40 px-1.5 py-0.5 rounded pointer-events-none">
-              {vp.label}
+              {vp.kind === 'front' && focusedBox ? '后视' : vp.label}
             </div>
           </div>
         ))}

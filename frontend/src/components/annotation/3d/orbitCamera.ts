@@ -2,6 +2,8 @@ import * as THREE from 'three'
 import type { PerspectiveCamera, OrthographicCamera } from 'three'
 import type { PointCloudBounds } from '../../../utils/pointCloud3d'
 import type { View3DType } from '../../../types/annotation3d'
+import type { Box3D } from '../../../store/annotationStore'
+import { boxOrthoFrame, type BoxOrthoView } from '../../../utils/box3dEdit'
 
 export interface OrbitState {
   spherical: { r: number; theta: number; phi: number }
@@ -109,6 +111,39 @@ export function fitOrthographicCamera(
       break
   }
   camera.lookAt(target.x, target.y, target.z)
+}
+
+/** 把正交相机缩到选中框上，并跟框的朝向对齐。平移和旋转不改变这个缩放。 */
+export function fitBoxOrthographicCamera(
+  camera: OrthographicCamera,
+  view: BoxOrthoView,
+  box: Box3D,
+  aspect: number,
+): void {
+  const frame = boxOrthoFrame(box, view)
+  const pad = 1.85
+  const safeAspect = Number.isFinite(aspect) && aspect > 0 ? aspect : 1
+  let halfW = Math.max((frame.spanRight / 2) * pad, 0.45)
+  let halfH = Math.max((frame.spanUp / 2) * pad, 0.45)
+  if (halfW / halfH < safeAspect) halfW = halfH * safeAspect
+  else halfH = halfW / safeAspect
+
+  camera.left = -halfW
+  camera.right = halfW
+  camera.top = halfH
+  camera.bottom = -halfH
+  const reach = Math.max(box.size.x, box.size.y, box.size.z, 1)
+  const dist = reach * 4
+  camera.near = 0.01
+  camera.far = dist * 3
+  camera.position.set(
+    box.center.x + frame.positionDir.x * dist,
+    box.center.y + frame.positionDir.y * dist,
+    box.center.z + frame.positionDir.z * dist,
+  )
+  camera.up.copy(frame.up)
+  camera.lookAt(box.center.x, box.center.y, box.center.z)
+  camera.updateProjectionMatrix()
 }
 
 export function panOrbitTarget(

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useCallback } from 'react'
 import useAnnotationStore, { Tool2D, Tool3D } from '../store/annotationStore'
+import { isBoxNudgeKey } from '../utils/box3dEdit'
 
 // ─── useAnnotationHotkeys ─────────────────────────────────────────────────────
 
@@ -29,6 +30,16 @@ export function useAnnotationHotkeys(options?: { onSave?: () => void }) {
       if (e.key === 'Delete' || e.key === 'Backspace') {
         if (selectedIds2d.length > 0) deleteAnnotation2d(selectedIds2d)
         if (selectedIds3d.length > 0) deleteBox3d(selectedIds3d)
+        return
+      }
+
+      const live = useAnnotationStore.getState()
+      if (
+        live.mode === '3d' &&
+        live.selectedIds3d.length === 1 &&
+        !e.ctrlKey && !e.metaKey && !e.altKey &&
+        isBoxNudgeKey(e.key)
+      ) {
         return
       }
 

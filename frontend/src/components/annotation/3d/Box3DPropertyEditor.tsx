@@ -1,5 +1,6 @@
 import { InputNumber, Switch } from 'antd'
 import useAnnotationStore, { type Box3D } from '../../../store/annotationStore'
+import { wrapAngle } from '../../../utils/box3dEdit'
 
 type Props = {
   box: Box3D
@@ -49,6 +50,19 @@ export default function Box3DPropertyEditor({ box, updateBox3d }: Props) {
         1,
         -180,
       )}
+      <div className="col-span-2">
+        <button
+          type="button"
+          disabled={box.locked}
+          onClick={() => {
+            useAnnotationStore.getState().pushHistory()
+            commit({ rotation: { ...box.rotation, y: wrapAngle(box.rotation.y + Math.PI) } })
+          }}
+          className="w-full h-7 rounded-md border border-white/10 text-[11px] text-white/70 hover:text-white hover:border-[#00d4ff]/40 disabled:opacity-30"
+        >
+          翻转朝向
+        </button>
+      </div>
       <div className="text-white/40">锁定</div>
       <div>
         <Switch

@@ -20,6 +20,8 @@ import { getAnnotateBackHref, isDemoTaskId } from '../utils/annotationRoutes'
 import { useProjectAnnotationQueue } from '../hooks/useProjectAnnotationQueue'
 import { emitProjectTaskStatus } from '../utils/projectTaskStatus'
 import { assignTrackId, parseSceneFrames } from '../utils/pointCloudScene'
+import { detectObjects3d } from '../utils/detectObjects3d'
+import { getLoadedPointCloud } from '../utils/loadedPointCloud'
 import {
   applyPointCloudSessionToStore,
   countPointCloudLabeled,
@@ -312,59 +314,54 @@ export default function PointCloudAnnotation() {
   )
 
   function loadAI3D() {
+    const positions = getLoadedPointCloud()
+    if (!positions) {
+      message.warning('点云还没加载完')
+      return
+    }
     setAiLoading(true)
-    setTimeout(() => {
-      const boxes = [
-        {
-          id: uuid(),
-          label: 'car',
-          color: '#00d4ff',
-          center: { x: 6, y: 0.55, z: -1.5 },
-          size: { x: 4.2, y: 1.5, z: 1.9 },
-          rotation: { x: 0, y: 0.15, z: 0 },
-          visible: true,
-          locked: false,
-          score: 0.92,
-          isAI: true,
-        },
-        {
-          id: uuid(),
-          label: 'car',
-          color: '#a78bfa',
-          center: { x: -4, y: 0.5, z: 4.5 },
-          size: { x: 3.8, y: 1.4, z: 1.7 },
-          rotation: { x: 0, y: 1.2, z: 0 },
-          visible: true,
-          locked: false,
-          score: 0.86,
-          isAI: true,
-        },
-        {
-          id: uuid(),
-          label: 'truck',
-          color: '#10b981',
-          center: { x: 1.5, y: 0.85, z: -8 },
-          size: { x: 7.5, y: 2.8, z: 2.2 },
-          rotation: { x: 0, y: -0.05, z: 0 },
-          visible: true,
-          locked: false,
-          score: 0.78,
-          isAI: true,
-        },
-      ]
+    window.setTimeout(() => {
+      const detected = detectObjects3d(positions)
+      const state = useAnnotationStore.getState()
+      const kept = state.boxes3d.filter((box) => !box.isAI)
+      if (detected.length === 0) {
+        setAiLoading(false)
+        message.info('当前点云里没有分出带类别的目标')
+        return
+      }
       const scene = usePointCloudSceneStore.getState()
       const frameBoxes = scene.labels.map((frame) => frame.boxes3d)
-      let stamped: Box3D[] = []
-      const withTracks = boxes.map((box) => {
+      let stamped: Box3D[] = [...kept]
+      const created = detected.map((item) => {
+        const color = state.labelClasses.find((label) => label.name === item.label)?.color ?? '#a78bfa'
+        const box: Box3D = {
+          id: uuid(),
+          label: item.label,
+          color,
+          center: item.center,
+          size: item.size,
+          rotation: item.rotation,
+          visible: true,
+          locked: false,
+          score: item.score,
+          isAI: true,
+        }
         const next = assignTrackId(box, frameBoxes, stamped)
         stamped = [...stamped, next]
         return next
       })
-      useAnnotationStore.setState({ boxes3d: withTracks })
-      useAnnotationStore.getState().markDirty()
+      state.pushHistory()
+      useAnnotationStore.setState({ boxes3d: [...kept, ...created] })
+      state.markDirty()
       setAiLoading(false)
-      message.success({ content: `AI 3D 预标注完成，生成 ${boxes.length} 个包围盒`, duration: 3 })
-    }, 1400)
+      const counts = new Map<string, number>()
+      for (const box of created) counts.set(box.label, (counts.get(box.label) ?? 0) + 1)
+      const summary = [...counts.entries()].map(([label, count]) => `${label} ×${count}`).join('，')
+      message.success({
+        content: `已从点云检出 ${created.length} 个目标（${summary}），带类别和置信度`,
+        duration: 3,
+      })
+    }, 0)
   }
 
   if (!hydrated) {

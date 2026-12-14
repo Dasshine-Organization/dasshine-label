@@ -1,6 +1,7 @@
 import { create } from 'zustand'
 import { immer } from 'zustand/middleware/immer'
 import { persist, subscribeWithSelector } from 'zustand/middleware'
+import { captureHistoryExtra, restoreHistoryExtra } from '../utils/historyExtra'
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -62,6 +63,13 @@ export interface AnnotationDraft {
 
 // ── Auto-save metadata ────────────────────────────────────────────────────────
 
+export interface HistorySnap {
+  annotations2d: Annotation2D[]
+  boxes3d: Box3D[]
+  /** 联合 2D 框等附加快照，由 historyExtra 读写 */
+  extra?: unknown
+}
+
 export interface AutoSaveMeta {
   lastSavedAt: string | null  // ISO
   isDirty: boolean            // unsaved changes exist
@@ -96,8 +104,8 @@ interface AnnotationState {
   opacity: number;
 
   // History
-  past: { annotations2d: Annotation2D[]; boxes3d: Box3D[] }[];
-  future: { annotations2d: Annotation2D[]; boxes3d: Box3D[] }[];
+  past: HistorySnap[];
+  future: HistorySnap[];
 
   // Draft / auto-save
   currentTaskId: string | null;
@@ -169,6 +177,14 @@ const DEFAULT_LABELS: LabelClass[] = [
 
 function draftKey(taskId: string, imageIndex: number) {
   return `${taskId}:${imageIndex}`
+}
+
+function historySnap(state: { annotations2d: Annotation2D[]; boxes3d: Box3D[] }): HistorySnap {
+  return {
+    annotations2d: JSON.parse(JSON.stringify(state.annotations2d)) as Annotation2D[],
+    boxes3d: JSON.parse(JSON.stringify(state.boxes3d)) as Box3D[],
+    extra: captureHistoryExtra(),
+  }
 }
 
 // ─── Store ────────────────────────────────────────────────────────────────────
@@ -401,32 +417,42 @@ const useAnnotationStore = create<AnnotationState>()(
     }),
 
     pushHistory: () => {
-      const { annotations2d, boxes3d, past } = get();
+      const entry = historySnap(get());
       set((s) => {
-        s.past = [...past.slice(-49), { annotations2d: JSON.parse(JSON.stringify(annotations2d)), boxes3d: JSON.parse(JSON.stringify(boxes3d)) }];
+        s.past = [...s.past.slice(-49), entry];
         s.future = [];
       });
     },
 
-    undo: () => set((s) => {
-      if (s.past.length === 0) return;
-      const prev = s.past[s.past.length - 1];
-      s.future.unshift({ annotations2d: JSON.parse(JSON.stringify(s.annotations2d)), boxes3d: JSON.parse(JSON.stringify(s.boxes3d)) });
-      s.past.pop();
-      s.annotations2d = prev.annotations2d;
-      s.boxes3d = prev.boxes3d;
-      s.autoSaveMeta.isDirty = true;
-    }),
+    undo: () => {
+      const past = get().past;
+      if (past.length === 0) return;
+      const prev = past[past.length - 1];
+      const current = historySnap(get());
+      set((s) => {
+        s.future.unshift(current);
+        s.past.pop();
+        s.annotations2d = prev.annotations2d;
+        s.boxes3d = prev.boxes3d;
+        s.autoSaveMeta.isDirty = true;
+      });
+      restoreHistoryExtra(prev.extra);
+    },
 
-    redo: () => set((s) => {
-      if (s.future.length === 0) return;
-      const next = s.future[0];
-      s.past.push({ annotations2d: JSON.parse(JSON.stringify(s.annotations2d)), boxes3d: JSON.parse(JSON.stringify(s.boxes3d)) });
-      s.future.shift();
-      s.annotations2d = next.annotations2d;
-      s.boxes3d = next.boxes3d;
-      s.autoSaveMeta.isDirty = true;
-    }),
+    redo: () => {
+      const future = get().future;
+      if (future.length === 0) return;
+      const next = future[0];
+      const current = historySnap(get());
+      set((s) => {
+        s.past.push(current);
+        s.future.shift();
+        s.annotations2d = next.annotations2d;
+        s.boxes3d = next.boxes3d;
+        s.autoSaveMeta.isDirty = true;
+      });
+      restoreHistoryExtra(next.extra);
+    },
       })),
       {
         name: 'dasshine-annotation-drafts',

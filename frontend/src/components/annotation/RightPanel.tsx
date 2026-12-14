@@ -263,7 +263,7 @@ function AnnotationList2D() {
 // ─── AnnotationList3D ────────────────────────────────────────────────────────
 
 function AnnotationList3D() {
-  const { boxes3d, selectedIds3d, selectBoxes3d, deleteBox3d, updateBox3d } = useAnnotationStore()
+  const { boxes3d, selectedIds3d, selectBoxes3d, deleteBox3d, updateBox3d, showConfidence } = useAnnotationStore()
   if (boxes3d.length === 0)
     return <div className="text-xs text-white/20 text-center py-6">暂无 3D 框</div>
   return (
@@ -287,6 +287,9 @@ function AnnotationList3D() {
               {box.size.x.toFixed(1)}×{box.size.y.toFixed(1)}×{box.size.z.toFixed(1)}
             </span>
             {box.isAI && <span className="text-[10px] text-[#00d4ff]/60">AI</span>}
+            {showConfidence && box.score != null && (
+              <span className="text-[10px] text-white/30">{(box.score * 100).toFixed(0)}%</span>
+            )}
             <button
               onClick={(e) => { e.stopPropagation(); deleteBox3d([box.id]) }}
               className="opacity-0 group-hover:opacity-100 text-white/30 hover:text-red-400 transition-all"
@@ -305,7 +308,7 @@ function AnnotationList3D() {
 // ─── PropertiesPanel ─────────────────────────────────────────────────────────
 
 function PropertiesPanel() {
-  const { mode, annotations2d, selectedIds2d, boxes3d, selectedIds3d, updateAnnotation2d, updateBox3d } = useAnnotationStore();
+  const { mode, annotations2d, selectedIds2d, boxes3d, selectedIds3d, updateAnnotation2d, updateBox3d, showConfidence } = useAnnotationStore();
 
   if (mode === '2d') {
     if (selectedIds2d.length === 0) return null;
@@ -348,6 +351,9 @@ function PropertiesPanel() {
         <div className="text-[10px] text-white/30 uppercase tracking-widest mb-2">3D 框属性</div>
         {typeof box.trackId === 'number' && (
           <p className="text-[10px] text-[#00d4ff]/70 font-mono">轨迹 #{box.trackId}</p>
+        )}
+        {showConfidence && box.score != null && (
+          <p className="text-[10px] text-white/45 font-mono">置信度 {(box.score * 100).toFixed(0)}%</p>
         )}
         <p className="text-[10px] text-white/25 mb-1">视口可拖拽彩色手柄调尺寸，或在此精确输入</p>
         <Box3DPropertyEditor box={box} updateBox3d={updateBox3d} />

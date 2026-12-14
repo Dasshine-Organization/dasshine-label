@@ -4,15 +4,77 @@
  */
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { v4 as uuid } from 'uuid'
-import useAnnotationStore from '../../../store/annotationStore'
+import useAnnotationStore, { type Box3D } from '../../../store/annotationStore'
 import { useFusionStore } from '../../../store/fusionAnnotationStore'
 import {
   cuboidCornerEdges,
+  fitBox3dToImageRect,
   pointInRect,
   projectBoxToImage,
   type FusionBox2D,
   type ProjectedBox2D,
 } from '../../../utils/fusionProjection'
+
+type HandleName = 'n' | 's' | 'e' | 'w' | 'ne' | 'nw' | 'se' | 'sw'
+
+const HANDLES: HandleName[] = ['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w']
+
+function handleAnchor(box: { x: number; y: number; w: number; h: number }, name: HandleName) {
+  const right = box.x + box.w
+  const bottom = box.y + box.h
+  const cx = box.x + box.w / 2
+  const cy = box.y + box.h / 2
+  if (name === 'nw') return { x: box.x, y: box.y }
+  if (name === 'n') return { x: cx, y: box.y }
+  if (name === 'ne') return { x: right, y: box.y }
+  if (name === 'e') return { x: right, y: cy }
+  if (name === 'se') return { x: right, y: bottom }
+  if (name === 's') return { x: cx, y: bottom }
+  if (name === 'sw') return { x: box.x, y: bottom }
+  return { x: box.x, y: cy }
+}
+
+function hitHandle(
+  box: { x: number; y: number; w: number; h: number },
+  point: { x: number; y: number },
+  size: number,
+): HandleName | null {
+  for (const name of [...HANDLES].reverse()) {
+    const anchor = handleAnchor(box, name)
+    if (Math.abs(point.x - anchor.x) <= size && Math.abs(point.y - anchor.y) <= size) return name
+  }
+  return null
+}
+
+function resizedRect(
+  origin: { x: number; y: number; w: number; h: number },
+  mode: HandleName,
+  point: { x: number; y: number },
+) {
+  let x1 = origin.x
+  let y1 = origin.y
+  let x2 = origin.x + origin.w
+  let y2 = origin.y + origin.h
+  if (mode.includes('w')) x1 = point.x
+  if (mode.includes('e')) x2 = point.x
+  if (mode.includes('n')) y1 = point.y
+  if (mode.includes('s')) y2 = point.y
+  return {
+    x: Math.min(x1, x2),
+    y: Math.min(y1, y2),
+    w: Math.max(8, Math.abs(x2 - x1)),
+    h: Math.max(8, Math.abs(y2 - y1)),
+  }
+}
+
+function cloneBox3d(box: Box3D): Box3D {
+  return {
+    ...box,
+    center: { ...box.center },
+    size: { ...box.size },
+    rotation: { ...box.rotation },
+  }
+}
 
 export default function FusionCameraPanel() {
   const open = useFusionStore((s) => s.open)
@@ -28,7 +90,31 @@ export default function FusionCameraPanel() {
   const svgRef = useRef<SVGSVGElement>(null)
   const fileRef = useRef<HTMLInputElement>(null)
   const [draft, setDraft] = useState<{ x: number; y: number; w: number; h: number } | null>(null)
+  const [activeManualId, setActiveManualId] = useState<string | null>(null)
   const dragRef = useRef<{ x: number; y: number } | null>(null)
+  const editRef = useRef<{
+    mode: HandleName | 'move'
+    origin: FusionBox2D
+    box3d: Box3D | null
+    pointer: { x: number; y: number }
+    pushed: boolean
+  } | null>(null)
+  const [grip, setGrip] = useState(18)
+
+  useEffect(() => {
+    if (!open) return
+    const svg = svgRef.current
+    if (!svg) return
+    const update = () => {
+      const ctm = svg.getScreenCTM()
+      const scale = ctm ? Math.hypot(ctm.a, ctm.b) : 0.3
+      setGrip(11 / Math.max(scale, 0.05))
+    }
+    update()
+    const observer = new ResizeObserver(update)
+    observer.observe(svg)
+    return () => observer.disconnect()
+  }, [open, camera?.id])
 
   const linkedIds = useMemo(() => {
     const ids = new Set<string>()
@@ -80,6 +166,20 @@ export default function FusionCameraPanel() {
     return { x: local.x, y: local.y }
   }
 
+  function applyImageEdit(rect: { x: number; y: number; w: number; h: number }) {
+    const edit = editRef.current
+    if (!edit || !camera) return
+    if (edit.box3d?.locked) return
+    if (!edit.pushed) {
+      useAnnotationStore.getState().pushHistory()
+      edit.pushed = true
+    }
+    useFusionStore.getState().updateManualBox(edit.origin.id, rect)
+    if (!edit.box3d) return
+    const patch = fitBox3dToImageRect(camera, edit.box3d, rect)
+    if (patch) useAnnotationStore.getState().updateBox3d(edit.box3d.id, patch)
+  }
+
   function onPointerDown(event: React.PointerEvent<SVGSVGElement>) {
     if (!camera) return
     const point = clientToImage(event)
@@ -90,16 +190,49 @@ export default function FusionCameraPanel() {
       event.currentTarget.setPointerCapture(event.pointerId)
       return
     }
-    const manualHit = [...manualOnCamera].reverse().find((box) => pointInRect(point.x, point.y, box))
-    if (manualHit?.box3dId) {
-      useAnnotationStore.getState().selectBoxes3d([manualHit.box3dId])
+    const manualHit = [...manualOnCamera].reverse().find((box) => (
+      hitHandle(box, point, grip) !== null || pointInRect(point.x, point.y, box)
+    ))
+    if (manualHit) {
+      const state = useAnnotationStore.getState()
+      const linked = manualHit.box3dId
+        ? state.boxes3d.find((box) => box.id === manualHit.box3dId) ?? null
+        : null
+      if (linked) state.selectBoxes3d([linked.id])
+      setActiveManualId(manualHit.id)
+      if (!linked?.locked) {
+        editRef.current = {
+          mode: hitHandle(manualHit, point, grip) ?? 'move',
+          origin: { ...manualHit },
+          box3d: linked ? cloneBox3d(linked) : null,
+          pointer: point,
+          pushed: false,
+        }
+        event.currentTarget.setPointerCapture(event.pointerId)
+      }
       return
     }
+    setActiveManualId(null)
     const projected = [...projections].reverse().find((item) => pointInRect(point.x, point.y, item))
     if (projected) useAnnotationStore.getState().selectBoxes3d([projected.box.id])
   }
 
   function onPointerMove(event: React.PointerEvent<SVGSVGElement>) {
+    const edit = editRef.current
+    if (edit) {
+      const point = clientToImage(event)
+      if (!point) return
+      const rect = edit.mode === 'move'
+        ? {
+            x: edit.origin.x + point.x - edit.pointer.x,
+            y: edit.origin.y + point.y - edit.pointer.y,
+            w: edit.origin.w,
+            h: edit.origin.h,
+          }
+        : resizedRect(edit.origin, edit.mode, point)
+      applyImageEdit(rect)
+      return
+    }
     const start = dragRef.current
     if (!start || tool !== 'bbox') return
     const point = clientToImage(event)
@@ -113,6 +246,7 @@ export default function FusionCameraPanel() {
   }
 
   function onPointerUp() {
+    editRef.current = null
     const start = dragRef.current
     const rect = draft
     dragRef.current = null
@@ -141,6 +275,7 @@ export default function FusionCameraPanel() {
       .manualBoxes.find((item) => item.cameraId === camera.id && item.box3dId && item.box3dId === selected?.id)
     if (previous) useFusionStore.getState().removeManualBox(previous.id)
     useFusionStore.getState().addManualBox(box)
+    setActiveManualId(box.id)
     if (selected) state.selectBoxes3d([selected.id])
   }
 
@@ -158,6 +293,8 @@ export default function FusionCameraPanel() {
   }
 
   const selectedManual = manualOnCamera.filter((box) => box.box3dId && selectedIds3d.includes(box.box3dId))
+  const handleBox = manualOnCamera.find((box) => box.id === activeManualId)
+    ?? manualOnCamera.find((box) => box.box3dId && selectedIds3d.length === 1 && box.box3dId === selectedIds3d[0])
 
   return (
     <div className="h-[232px] shrink-0 border-t border-[#1e1e2e] bg-[#0c0c12] flex flex-col">
@@ -282,6 +419,25 @@ export default function FusionCameraPanel() {
                 </text>
               </g>
             ))}
+            {tool === 'select' && handleBox && (
+              <g>
+                {HANDLES.map((name) => {
+                  const anchor = handleAnchor(handleBox, name)
+                  return (
+                    <rect
+                      key={name}
+                      x={anchor.x - grip / 2}
+                      y={anchor.y - grip / 2}
+                      width={grip}
+                      height={grip}
+                      fill="#0c0c12"
+                      stroke="#00d4ff"
+                      strokeWidth={2}
+                    />
+                  )
+                })}
+              </g>
+            )}
             {draft && draft.w > 0 && draft.h > 0 && (
               <rect
                 x={draft.x}
@@ -300,7 +456,7 @@ export default function FusionCameraPanel() {
         <div className="w-[210px] shrink-0 border-l border-[#1e1e2e] px-3 py-2 text-[10px] text-white/40 leading-relaxed">
           <div className="text-white/60 mb-1">当前相机 {camera.name}</div>
           <div>虚线框是 3D 框按相机标定投影的结果，点击可选中对应 3D 框。</div>
-          <div className="mt-1">先在点云里选中 3D 框，再用「画框关联」在图像上画出 2D 框。实线框会随草稿保存。</div>
+          <div className="mt-1">先在点云里选中 3D 框，再用「画框关联」在图像上画出 2D 框。拖动实线框或四边手柄时，关联的 3D 框会跟着改。</div>
           <div className="mt-1">点「仅点云」可回到纯点云画面，已画的关联框仍会保留。上传真实图像后，没有标定的投影只作参考。</div>
         </div>
       </div>
